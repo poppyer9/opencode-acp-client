@@ -580,6 +580,7 @@ export class Service {
         typeof input['resume'] === 'object' && input['resume'] !== null
           ? (input['resume'] as { agentSessionId?: string; visibleSessionId?: string })
           : undefined;
+      const localSubagentTap = input['localSubagentTap'] === true ? true : undefined;
       try {
         answer(
           await this.#ensureAgent({
@@ -589,6 +590,7 @@ export class Service {
             ...(name ? { name } : {}),
             ...(requestedPort !== undefined ? { port: requestedPort } : {}),
             ...(resume ? { resume } : {}),
+            ...(localSubagentTap ? { localSubagentTap: true } : {}),
           }),
         );
       } catch (error) {
@@ -637,18 +639,21 @@ export class Service {
           args?: unknown;
           directory?: unknown;
           port?: unknown;
+          localSubagentTap?: unknown;
         };
         const command = typeof record.typed === 'string' ? record.typed : record.agent;
         if (typeof command !== 'string' || command.length === 0) continue;
         const args = Array.isArray(record.args) ? record.args.filter((a): a is string => typeof a === 'string') : [];
         const directory = typeof record.directory === 'string' ? record.directory : process.cwd();
         const port = typeof record.port === 'number' && Number.isInteger(record.port) ? record.port : undefined;
+        const localSubagentTap = record.localSubagentTap === true ? true : undefined;
         this.log(`[service] restoring ${command}${port ? ` on :${port}` : ''}`);
         await this.#ensureAgent({
           command,
           args,
           directory,
           ...(port !== undefined ? { port } : {}),
+          ...(localSubagentTap ? { localSubagentTap: true } : {}),
         });
       } catch (error) {
         this.log(`[service] could not restore ${file}: ${String(error)}`);
@@ -664,12 +669,22 @@ export class Service {
     /** A port the caller insists on (a restart restoring a bridge its clients still retry). */
     port?: number;
     resume?: { agentSessionId?: string; visibleSessionId?: string };
+    localSubagentTap?: boolean;
   }): Promise<AgentEndpoint> {
     const identity = agentIdentity(request.command, request.args, {
       ...(request.name ? { name: request.name } : {}),
     });
     const existing = this.#agents.get(identity.name);
     if (existing && isAlive(existing.endpoint.pid)) {
+      if (request.localSubagentTap && !existing.endpoint.localSubagentTap) {
+        existing.bridge.enableLocalSubagentTap();
+        existing.endpoint.localSubagentTap = true;
+        try {
+          writeFileSync(agentEndpointFile(identity), `${JSON.stringify(existing.endpoint, undefined, 2)}\n`);
+        } catch {
+          /* non-fatal */
+        }
+      }
       return existing.endpoint;
     }
 
@@ -719,6 +734,7 @@ export class Service {
       // `dsh fish` into `…/@deepseek-ai/dsh/lib/bin.js fish`, which is a second agent for the same
       // program — the two-writers failure this project keeps fixing).
       typed: request.command,
+      ...(request.localSubagentTap ? { localSubagentTap: true } : {}),
     };
 
     // ★ In-process, not a child. The service IS the tree now (opencode's shape): one process
@@ -773,6 +789,7 @@ export class Service {
       ...(request.resume?.visibleSessionId
         ? { resumeVisibleSessionId: request.resume.visibleSessionId }
         : {}),
+      ...(request.localSubagentTap ? { localSubagentTap: true } : {}),
       onLog: (line: string) => this.log(`[${identity.name}] ${line}`),
     });
     endpoint.pid = process.pid;
