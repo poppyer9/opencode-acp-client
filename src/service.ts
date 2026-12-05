@@ -183,6 +183,8 @@ export interface AgentEndpoint {
   pid: number;
   version: string;
   startedAt: number;
+  /** Fork-only: passive local transcript.jsonl subagent tap enabled for this daemon. */
+  localSubagentTap?: boolean;
 }
 
 export function readAgentEndpoint(
@@ -227,6 +229,8 @@ export async function requestAgent(
      * The intent therefore has to travel with the request.
      */
     resume?: { agentSessionId?: string; visibleSessionId?: string };
+    /** Fork-only: enable passive local transcript.jsonl subagent tap on this agent bridge. */
+    localSubagentTap?: boolean;
   },
   timeoutMs = 30_000,
 ): Promise<AgentEndpoint> {

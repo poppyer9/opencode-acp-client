@@ -152,6 +152,14 @@ describe('removed and renamed options', () => {
     expect(args.passThrough ?? []).not.toContain('--standalone');
     expect(args.directory).toBe('/work');
   });
+
+  it('supports --bridge-local-tap without forwarding it to the TUI', () => {
+    const off = parseArgs(['--', 'agent']);
+    expect(off.localSubagentTap).toBe(false);
+    const on = parseArgs(['--bridge-local-tap', '--', 'agent']);
+    expect(on.localSubagentTap).toBe(true);
+    expect(on.passThrough).toEqual([]);
+  });
 });
 
 describe('the exit epilogue\'s resume line', () => {
@@ -214,6 +222,15 @@ describe('the exit epilogue\'s resume line', () => {
   it('drops boolean --no-tui without eating the following separator or agent args', () => {
     const line = withArgv(
       ['node', '/nvm/bin/oc-acp-client', '--no-tui', '--', 'agy', 'acp'],
+      process.cwd(),
+      () => resumeCommand('ses_NOW'),
+    );
+    expect(line).toBe('oc-acp-client -s ses_NOW');
+  });
+
+  it('drops --bridge-local-tap from the rewritten resume line', () => {
+    const line = withArgv(
+      ['node', '/nvm/bin/oc-acp-client', '--bridge-local-tap', '--', 'agy', 'acp'],
       process.cwd(),
       () => resumeCommand('ses_NOW'),
     );

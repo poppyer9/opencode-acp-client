@@ -130,6 +130,7 @@ interface ParsedArgs {
    * harness, and for inspecting the raw surface.
    */
   launch: boolean;
+  localSubagentTap: boolean;
   logPath: string | undefined;
   /** opencode flags and any unknown args, passed to the TUI verbatim. */
   passThrough: string[];
@@ -490,6 +491,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let nativeSubcommand: string | undefined;
   let sawFirstBare = false;
   let launch = true;
+  let localSubagentTap = false;
   let logPath: string | undefined;
   let session: string | undefined;
   let continueSession = false;
@@ -895,6 +897,10 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       webPassword = arg === '--web-password' ? String(argv[++index]) : arg.slice('--web-password='.length);
       continue;
     }
+    if (arg === '--bridge-local-tap') {
+      localSubagentTap = true;
+      continue;
+    }
     if (bridgeCommand === 'upgrade') {
       if (arg === '--check') upgradeCheck = true;
       else unknownUpgrade.push(arg);
@@ -1122,6 +1128,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     agentCommand,
     agentArgs,
     launch,
+    localSubagentTap,
     logPath,
     passThrough,
     session,
@@ -1352,6 +1359,7 @@ export function printHelp(): void {
         // users at it would be advertising a trap.
         ['--server <url>', 'Attach the TUI to a bridge that is already running (probes it first)'],
         ['--standalone', 'Run with a private bridge in this process, instead of the background service'],
+        ['--bridge-local-tap', 'Passively tail local transcript.jsonl subagent logs (read-only)'],
         ['--auto', 'Auto-approve permissions that are not explicitly denied (handed to the TUI)'],
         ['--prompt <text>', 'Prefill the composer (handed to the TUI)'],
         ['--version, -v', "Show this package's version"],
@@ -1815,6 +1823,7 @@ export function resumeCommand(sessionId: string): string {
     '--bridge-log',
   ]);
   const BRIDGE_BOOL_FLAGS = new Set([
+    '--bridge-local-tap',
     '--no-tui',
   ]);
   const typed = process.argv.slice(2).filter(
@@ -2898,6 +2907,7 @@ async function attachThroughService(
       args: commandArgs,
       directory: args.directory,
       ...(args.agentName ? { name: args.agentName } : {}),
+      ...(args.localSubagentTap ? { localSubagentTap: true } : {}),
       ...(resume.resume ? { resume: resume.resume } : {}),
     },
     AGENT_REQUEST_TIMEOUT_MS,
@@ -3446,6 +3456,7 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     webPassword: args.webPassword ?? process.env['OPENCODE_WEB_PASSWORD'],
     ...(args.corsOrigins.length > 0 ? { corsOrigins: args.corsOrigins } : {}),
     continueMode: false,
+    ...(args.localSubagentTap ? { localSubagentTap: true } : {}),
     onLog: log,
   });
 
