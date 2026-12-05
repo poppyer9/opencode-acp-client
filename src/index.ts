@@ -129,6 +129,7 @@ interface ParsedArgs {
    * harness, and for inspecting the raw surface.
    */
   launch: boolean;
+  localSubagentTap: boolean;
   logPath: string | undefined;
   /** opencode flags and any unknown args, passed to the TUI verbatim. */
   passThrough: string[];
@@ -288,6 +289,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let nativeSubcommand: string | undefined;
   let sawFirstBare = false;
   let launch = true;
+  let localSubagentTap = false;
   let logPath: string | undefined;
   let session: string | undefined;
   let continueSession = false;
@@ -444,6 +446,10 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       logPath = arg === '--bridge-log' ? String(argv[++index]) : arg.slice('--bridge-log='.length);
       continue;
     }
+    if (arg === '--bridge-local-tap') {
+      localSubagentTap = true;
+      continue;
+    }
     if (bridgeCommand === 'upgrade') {
       if (arg === '--check') upgradeCheck = true;
       else unknownUpgrade.push(arg);
@@ -572,6 +578,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     agentCommand,
     agentArgs,
     launch,
+    localSubagentTap,
     logPath,
     passThrough,
     session,
@@ -735,6 +742,7 @@ export function printHelp(): void {
         ['--bridge-port <n>', 'Pin the port instead of choosing a free one; no TUI'],
         ['--bridge-host <a>', 'Listen address (default 127.0.0.1; 0.0.0.0 accepts other machines, and the bridge has no auth)'],
         ['--bridge-log <p>', 'Bridge log path (default: stderr, or a file under TMPDIR once the TUI starts)'],
+        ['--bridge-local-tap', 'Passively tail local transcript.jsonl subagent logs (read-only)'],
         ['--no-tui', 'Serve HTTP/SSE only; prints a ready line carrying the chosen port, for a script to read'],
         ['--version, -v', "Show this package's version"],
       ]),
@@ -1126,6 +1134,7 @@ export function resumeCommand(sessionId: string): string {
     '--bridge-log',
   ]);
   const BRIDGE_BOOL_FLAGS = new Set([
+    '--bridge-local-tap',
     '--no-tui',
   ]);
   const typed = process.argv.slice(2).filter(
@@ -1823,6 +1832,7 @@ async function main(): Promise<void> {
     resumeSession: resolvedSession,
     resumeVisibleSessionId: args.session,
     continueMode: false,
+    ...(args.localSubagentTap ? { localSubagentTap: true } : {}),
     onLog: log,
   });
 

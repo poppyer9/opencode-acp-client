@@ -179,6 +179,13 @@ export class AcpTranslator {
      * usable without a map (tests).
      */
     private readonly onTitle?: (record: SessionRecord) => void,
+    /**
+     * Called when a root session receives a subagent delegation tool call (`name === 'task'`)
+     * or a `send_message` wakeup targeting an existing subagent (`hintChildUuid`).
+     * Used by `--bridge-local-tap` to lazily arm local `transcript.jsonl` tailing only once a
+     * subagent is actually triggered, keeping startup and non-subagent sessions completely idle.
+     */
+    private readonly onSubagentToolCall?: (record: SessionRecord, hintChildUuid?: string) => void,
   ) {}
 
   /**
@@ -1311,6 +1318,21 @@ export class AcpTranslator {
       normalized = this.decorateChildCardInput(baseDesc, childProgress, normalized);
     }
     if (knownName === undefined || knownName !== name) this.toolNames.set(callId, name);
+    if (!record.session.parentID) {
+      if (name === 'task') {
+        this.onSubagentToolCall?.(record);
+      } else if (
+        (typeof reportedName === 'string' && reportedName.toLowerCase() === 'send_message') ||
+        name === 'send_message'
+      ) {
+        const recordInput =
+          merged && typeof merged === 'object' && !Array.isArray(merged)
+            ? (merged as Record<string, unknown>)
+            : undefined;
+        const recipient = recordInput ? valueByKeyName(recordInput, ['recipient', 'conversationId']) : undefined;
+        this.onSubagentToolCall?.(record, typeof recipient === 'string' ? recipient.trim() : undefined);
+      }
+    }
 
     let id = partId;
     if (!id) {

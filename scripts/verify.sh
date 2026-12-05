@@ -316,6 +316,7 @@ else
   add_case "restore-turn"     "a tool call on a session restored after a restart"
   add_case "form"             "the form dialog (asks a question, we answer, it closes)"
   add_case "subagent"         "child SessionRecords, <Subagent> cards, SubagentsTab, interrupt, and Back-to-parent"
+  add_case "local-tap"        "fork-only passive local transcript.jsonl tap (--bridge-local-tap)"
   add_case "cancel"           "cancellation (Escape twice -> session.interrupt)"
   add_case "queue"            "a follow-up sent during a turn is queued"
   add_case "shell-history"    "a !command row survives reopening the session"

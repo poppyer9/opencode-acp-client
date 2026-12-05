@@ -62,8 +62,10 @@
  */
 
 import process from 'node:process'
+import { randomUUID } from 'node:crypto'
 import { spawn as spawnChild } from 'node:child_process'
-import { existsSync, writeFileSync as writeChildPid } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, writeFileSync as writeChildPid } from 'node:fs'
+import { join } from 'node:path'
 
 // FAKE_ACP_SPAWN_CHILD=<pid file>: fork a helper that outlives a naive `child.kill`
 // (the orphan shape), so a test can prove the client kills the whole process group.
@@ -816,6 +818,108 @@ async function runPrompt(sessionId, prompt) {
   // Gates around the tool block: a test can assert what the bridge published BEFORE the
   // call started and again while it is still open (see FAKE_ACP_GATE above).
   if (process.env.FAKE_ACP_GATE && process.env.FAKE_ACP_TOOL === '1') await gate('before-tool')
+  if (process.env.FAKE_ACP_LOCAL_TAP_DIR) {
+    const tapDir = process.env.FAKE_ACP_LOCAL_TAP_DIR
+    const childUuid = 'aaaaaaaa-1111-4222-8333-444444444444'
+    const childRunningUuid = 'bbbbbbbb-1111-4222-8333-444444444444'
+    update(sessionId, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call-agy-sub-1',
+      name: 'invoke_subagent',
+      title: 'invoke_subagent',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { Role: 'Local Tap Worker', TypeName: 'research', Prompt: 'Inspect README.md' },
+    })
+    update(sessionId, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'call-agy-sub-1',
+      status: 'completed',
+      content: [{ type: 'text', text: '' }],
+      rawOutput: {},
+    })
+
+    const writeTranscript = (uuid, promptText, staysRunning) => {
+      const logsDir = join(tapDir, 'brain', uuid, '.system_generated', 'logs')
+      mkdirSync(logsDir, { recursive: true })
+      const lines = [
+        JSON.stringify({
+          step_index: 0,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          created_at: '2026-12-04T22:29:36Z',
+          content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-04T22:29:36Z sender=${sessionId} priority=MESSAGE_PRIORITY_HIGH content=${promptText}\n</SYSTEM_MESSAGE>`,
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          thinking: 'Inspecting README.md via local tap',
+          tool_calls: [
+            { name: 'read_file', args: { Path: '"README.md"', StartLine: '1', EndLine: '10' } },
+            { name: 'edit_file', args: { Path: '"demo.ts"', Target: '"a"', Replacement: '"b"' } },
+            { name: 'run_command', args: { CommandLine: '"echo tap-shell"' } },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'Created At: 2026-12-04T14:29:38-08:00\nCompleted At: 2026-12-04T14:29:38-08:00\nTAP_READ_OK',
+        }),
+        JSON.stringify({
+          step_index: 3,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'Edited demo.ts',
+        }),
+        JSON.stringify({
+          step_index: 4,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'TAP_SHELL_OK',
+        }),
+      ]
+      if (!staysRunning) {
+        lines.push(
+          JSON.stringify({
+            step_index: 5,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            content: 'TAP_CHILD_DONE',
+          }),
+        )
+      }
+      writeChildPid(join(logsDir, 'transcript.jsonl'), lines.join('\n') + '\n')
+    }
+
+    writeTranscript(childUuid, 'Inspect README.md', false)
+    if (process.env.FAKE_ACP_LOCAL_TAP_STAYS_RUNNING === '1') {
+      update(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-agy-sub-2',
+        name: 'invoke_subagent',
+        title: 'invoke_subagent',
+        kind: 'other',
+        status: 'in_progress',
+        rawInput: { Role: 'Running Tap Worker', TypeName: 'general', Prompt: 'Long background check' },
+      })
+      update(sessionId, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call-agy-sub-2',
+        status: 'completed',
+        content: [{ type: 'text', text: '' }],
+        rawOutput: {},
+      })
+      writeTranscript(childRunningUuid, 'Long background check', true)
+    }
+  }
   if (process.env.FAKE_ACP_SUBAGENT && !sessionId.startsWith('child-')) {
     const shape = process.env.FAKE_ACP_SUBAGENT
     const childUpdatesEnabled =
@@ -1427,6 +1531,12 @@ async function runPrompt(sessionId, prompt) {
 }
 
 async function onMessage(msg) {
+  if (process.env.FAKE_ACP_LOG_METHODS && msg.method) {
+    appendFileSync(
+      process.env.FAKE_ACP_LOG_METHODS,
+      JSON.stringify({ method: msg.method, params: msg.params ?? null }) + '\n',
+    )
+  }
   // A *response* to something we asked: `{id, result|error}` with no `method`.
   // This used to require `msg.method !== undefined`, which meant the client's
   // answers never resolved anything — they fell through to the switch and were
@@ -1458,7 +1568,10 @@ async function onMessage(msg) {
         )
       }
       nextSession += 1
-      const sessionId = `fake-session-${nextSession}`
+      const sessionId =
+        process.env.FAKE_ACP_UUID_SESSIONS === '1' || process.env.FAKE_ACP_LOCAL_TAP_DIR
+          ? randomUUID()
+          : `fake-session-${nextSession}`
       sessions.set(sessionId, {
         cwd: msg.params?.cwd ?? process.cwd(),
         model: defaultModelValue(),
@@ -2016,6 +2129,17 @@ async function onMessage(msg) {
             kind: 'execute',
             status: 'in_progress',
             rawInput: { command: 'sleep 600' },
+          })
+        }
+        if (process.env.FAKE_ACP_HANG_SUBAGENT === '1') {
+          update(sessionId, {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'call-hang-subagent',
+            name: 'invoke_subagent',
+            title: 'invoke_subagent',
+            kind: 'other',
+            status: 'in_progress',
+            rawInput: { Role: 'Hanging Tap Worker', TypeName: 'research', Prompt: 'Still running' },
           })
         }
         hangingPrompts.set(sessionId, () => {

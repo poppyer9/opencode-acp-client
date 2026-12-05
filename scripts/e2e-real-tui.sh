@@ -178,6 +178,10 @@ elif [ "$MODE" = "variant" ]; then
 elif [ "$MODE" = "subagent" ]; then
   FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_SUBAGENT=dsh FAKE_ACP_CAPS_CHILD_UPDATES=1 FAKE_ACP_CHILD_UPDATES=1 FAKE_ACP_CHILD_SLOW=1 FAKE_ACP_REPLY=PARENT_SUBAGENT_DONE}"
   REPLY_TEXT="${REPLY_TEXT:-PARENT_SUBAGENT_DONE}"
+elif [ "$MODE" = "local-tap" ]; then
+  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_LOCAL_TAP_STAYS_RUNNING=1 FAKE_ACP_REPLY=PARENT_LOCAL_TAP_DONE}"
+  REPLY_TEXT="${REPLY_TEXT:-PARENT_LOCAL_TAP_DONE}"
+  BRIDGE_EXTRA_FLAGS="${BRIDGE_EXTRA_FLAGS:---bridge-local-tap}"
 elif [ "$MODE" = "multi-tab-resume" ]; then
   # Exercises both blank-resume regressions together:
   # 1) ACP session/list discovery (must not poison sessions via session.created)
@@ -201,6 +205,10 @@ REPLY_TEXT="${REPLY_TEXT:-PONG_FROM_AGENT}"
 ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}"
 WORK="$(mktemp -d)"
 LOG="$WORK/bridge.log"
+if [ "$MODE" = "local-tap" ]; then
+  FAKE_ENV="$FAKE_ENV FAKE_ACP_LOCAL_TAP_DIR=$WORK/agy-app-data"
+  AGENT_EXTRA_ARGS="--app-data-dir $WORK/agy-app-data"
+fi
 # ★ From v2.3.0 the TUI summarises a run of tool calls into ONE collapsed activity row by
 # default (`session.verbosity: "low"`, measured in `packages/tui/src/component/dialog-config.tsx`).
 # Every assertion here is about the tool row being RENDERED — command, input, no stuck pending
@@ -509,11 +517,11 @@ echo "▸ bridge in tmux:$BRIDGE (server-only), workspace $WORK"
 if [ -n "${AGENT:-}" ]; then
   tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
     "cd $REPO && zsh -lic 'cd $REPO && OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
-     --bridge-log $LOG -- ${AGENT}'"
+     --bridge-log $LOG ${BRIDGE_EXTRA_FLAGS:-} -- ${AGENT}'"
 else
   tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
     "cd $REPO && $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
-     --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+     --bridge-log $LOG ${BRIDGE_EXTRA_FLAGS:-} -- node $REPO/tests/fake-acp-agent.mjs ${AGENT_EXTRA_ARGS:-}"
 fi
 
 for _ in $(seq 1 40); do
@@ -2606,6 +2614,97 @@ print(" ".join(sorted({ch for ch in sys.stdin.read() if ch in spinners})))
   fi
   if printf '%s\n%s\n%s' "$PANE_PARENT" "$PANE_CHILD" "$PANE_BACK" | grep -q 'UnexpectedStatus'; then
     fail "UnexpectedStatus appeared during subagent navigation"
+  fi
+  exit "$FAILED"
+fi
+
+# ---------------------------------------------------------------------------
+# `MODE=local-tap` — fork-only passive local transcript.jsonl tap UX check.
+# ---------------------------------------------------------------------------
+if [ "$MODE" = "local-tap" ]; then
+  tmux new-session -d -s "$CLIENT" -x 120 -y 36 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL"
+  wait_for_pane 'Ask anything' 'the composer' 180 || fail "the TUI never became ready for input"
+
+  send_prompt "run local tap subagents"
+  wait_for_pane 'PARENT_LOCAL_TAP_DONE' 'parent turn completion' 60 \
+    && ok "parent turn completed with local tap subagents" \
+    || fail "parent turn never completed"
+  wait_for_pane 'Local Tap Worker' 'tapped <Subagent> card' 20 \
+    && ok "tapped <Subagent> card rendered" \
+    || fail "tapped <Subagent> card never rendered"
+  wait_for_pane 'Running Tap Worker' 'running tapped <Subagent> card' 20 \
+    && ok "running tapped <Subagent> card rendered" \
+    || fail "running tapped <Subagent> card never rendered"
+  PANE_PARENT="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane local-tap-parent "$PANE_PARENT"
+
+  PARENT_SID="$(grep -o 'POST /api/session/[^/]*/prompt' "$LOG" 2>/dev/null | head -1 | sed 's|POST /api/session/||; s|/prompt||')"
+  [ -n "$PARENT_SID" ] || fail "missing parent session id in bridge log"
+
+  # Open SubagentsTab via Down arrow -> Running Tap Worker -> Ctrl+D interrupt.
+  tmux send-keys -t "$CLIENT" Down
+  wait_for_pane 'Running Tap Worker' 'SubagentsTab running tapped child' 15 \
+    && ok "SubagentsTab lists running tapped child" \
+    || fail "SubagentsTab never showed running tapped child"
+  tmux send-keys -t "$CLIENT" C-d
+  wait_for_pane 'No active subagents' 'SubagentsTab active list cleared after interrupt' 20 \
+    && ok "Ctrl+D interrupted the running tapped child" \
+    || fail "Ctrl+D did not clear the running tapped child"
+
+  # Toggle inactive subagents with Ctrl+A, then select completed child (Local Tap Worker).
+  tmux send-keys -t "$CLIENT" C-a
+  wait_for_pane 'Local Tap Worker' 'completed tapped child in SubagentsTab' 15 \
+    && ok "Ctrl+A revealed completed tapped child" \
+    || fail "Ctrl+A never revealed completed tapped child"
+
+  TARGET_INDEX="$(curl -fsS "$URL/api/session?parentID=$PARENT_SID" | python3 -c '
+import json, sys
+rows = sorted(json.load(sys.stdin)["data"], key=lambda s: s["time"]["updated"], reverse=True)
+print(next((i for i, s in enumerate(rows) if s.get("acpSessionId") == "aaaaaaaa-1111-4222-8333-444444444444"), 0))
+' 2>/dev/null || echo 0)"
+  if [ "$TARGET_INDEX" -gt 0 ]; then
+    for _ in $(seq 1 "$TARGET_INDEX"); do
+      tmux send-keys -t "$CLIENT" Down
+    done
+  fi
+  tmux send-keys -t "$CLIENT" Enter
+
+  wait_for_pane 'TAP_CHILD_DONE' 'tapped child transcript output' 20 \
+    && ok "tapped child displays final text output" \
+    || fail "tapped child transcript text never rendered"
+  PANE_CHILD="$(tmux capture-pane -p -S -120 -t "$CLIENT")"
+  save_pane local-tap-child "$PANE_CHILD"
+  if printf '%s' "$PANE_CHILD" | grep -q 'README.md' && printf '%s' "$PANE_CHILD" | grep -q 'demo.ts' && printf '%s' "$PANE_CHILD" | grep -q 'tap-shell'; then
+    ok "tapped child displays decoded Read/Edit/Shell cards"
+  else
+    fail "tapped child missing decoded Read/Edit/Shell cards"
+  fi
+
+  # Verify read-only tap local guards (OpenCode v2.4.4 TUI hides <Prompt> on child sessions
+  # and shows SubagentsTab; direct API calls must reject /prompt 409, /command 400, /shell 400).
+  CHILD_SID="$(curl -fsS "$URL/api/session?parentID=$PARENT_SID" | python3 -c '
+import json, sys
+rows = json.load(sys.stdin)["data"]
+print(next((s["id"] for s in rows if s.get("acpSessionId") == "aaaaaaaa-1111-4222-8333-444444444444"), ""))
+' 2>/dev/null || true)"
+  [ -n "$CHILD_SID" ] || fail "missing tapped child session id"
+  PROMPT_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"parts":[{"type":"text","text":"steer"}]}' "$URL/api/session/$CHILD_SID/prompt")"
+  [ "$PROMPT_CODE" = "409" ] \
+    && ok "bridge rejected readOnlyTap child prompt locally with 409" \
+    || fail "expected 409 on readOnlyTap child prompt, got $PROMPT_CODE"
+
+  # Back-to-parent shortcut (`Escape`).
+  tmux send-keys -t "$CLIENT" Escape
+  wait_for_pane 'PARENT_LOCAL_TAP_DONE' 'parent transcript after Back-to-parent' 20 \
+    && ok "Back-to-parent returned to parent transcript" \
+    || fail "Back-to-parent never returned to parent transcript"
+  PANE_BACK="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane local-tap-back "$PANE_BACK"
+
+  if printf '%s\n%s\n%s' "$PANE_PARENT" "$PANE_CHILD" "$PANE_BACK" | grep -q 'UnexpectedStatus'; then
+    fail "UnexpectedStatus appeared during local-tap navigation"
+  else
+    ok "no UnexpectedStatus during local-tap UX"
   fi
   exit "$FAILED"
 fi

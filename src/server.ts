@@ -102,6 +102,7 @@ import {
   type SessionMapModel,
 } from './session-map.js';
 import type { ChildSessionEvent } from './subagent-sessions.js';
+import { LocalSubagentTap, resolveAgyAppDataDir } from './local-subagent-tap.js';
 import { SseHub } from './sse.js';
 import { AcpTranslator } from './translate/events.js';
 import { buildPermissionRequestInfo } from './translate/permissions.js';
@@ -221,6 +222,12 @@ export interface BridgeServerOptions {
   focusGapMs?: number;
   /** Override the out-of-turn wakeup quiescence settle delay (default `300` ms) for tests. */
   outOfTurnIdleMs?: number;
+  /** Enable fork-only passive read-only local `transcript.jsonl` subagent tap (`--bridge-local-tap`). */
+  localSubagentTap?: boolean;
+  /** Override Antigravity `appDataDir` for `localSubagentTap` (defaults to `--app-data-dir` or `~/.gemini/antigravity-cli`). */
+  localSubagentTapDir?: string;
+  /** Override poll interval (ms) for `localSubagentTap` in tests. */
+  localSubagentTapPollMs?: number;
   onLog?: (line: string) => void;
 }
 
@@ -298,6 +305,8 @@ export class BridgeServer {
   private readonly loadingNoticesEmitted = new Set<string>();
   private readonly loadingNoticeTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly outOfTurnTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly startedAtMs = Date.now();
+  private localTap: LocalSubagentTap | null = null;
   private closing = false;
   /**
    * The session the client is looking at, for the model catalog.
@@ -433,6 +442,8 @@ export class BridgeServer {
 
   async close(): Promise<void> {
     this.closing = true;
+    this.localTap?.close();
+    this.localTap = null;
     for (const timer of this.loadingNoticeTimers.values()) clearTimeout(timer);
     this.loadingNoticeTimers.clear();
     this.loadingNoticesEmitted.clear();
@@ -2253,7 +2264,15 @@ export class BridgeServer {
       // Remember the intent: the turn settles later, and by then the agent's stop
       // reason is the only other evidence of what happened.
       record.interruptRequested = true;
-      agent?.cancel(record.acpSessionId ?? sessionId);
+      const parentRecord = record.session.parentID ? this.state.get(record.session.parentID) : undefined;
+      const parentCancelling = Boolean(parentRecord?.interruptRequested);
+      if (!record.readOnlyTap || (interrupted && !parentCancelling)) {
+        agent?.cancel(record.acpSessionId ?? sessionId);
+      }
+      if (interrupted && record.acpSessionId) {
+        if (record.readOnlyTap) this.localTap?.markChildInterrupted(record.acpSessionId);
+        else if (!record.session.parentID) this.localTap?.markParentCancelled(record.acpSessionId);
+      }
       // ACP's cancellation contract, in the order the spec states it: mark the
       // turn's unfinished tool calls cancelled, then answer everything the agent
       // is blocked on. Doing only the notification leaves a permission dialog and
@@ -3866,9 +3885,8 @@ export class BridgeServer {
         record.turnBaseline = undefined;
         this.bindAgentSessionId(record, acpSessionId);
         const result = await this.runPrompt(agent, acpSessionId, kept);
-        translator.recordPromptUsage(record, (result as { usage?: unknown } | undefined)?.usage);
         this.log(`[bridge] prompt settled stopReason=${JSON.stringify((result as { stopReason?: string } | undefined)?.stopReason)}`);
-        translator.endTurn(record, turnOutcome(result, record));
+        this.finishAgentTurn(record, acpSessionId, translator, result);
       } catch (err) {
         const text = err instanceof Error ? err.message : String(err);
         if (text.includes('agent exited')) {
@@ -3893,6 +3911,20 @@ export class BridgeServer {
    * active ACP prompt` — which used to surface as a red line at the end of the new
    * reply. A cancel clears the agent's stale prompt; then the prompt runs once.
    */
+  private finishAgentTurn(
+    record: SessionRecord,
+    acpSessionId: string,
+    translator: AcpTranslator,
+    result: Awaited<ReturnType<AcpClient['prompt']>>,
+  ): void {
+    translator.recordPromptUsage(record, (result as { usage?: unknown } | undefined)?.usage);
+    const outcome = turnOutcome(result, record);
+    translator.endTurn(record, outcome);
+    if (outcome.interrupted && !record.session.parentID) {
+      this.localTap?.markParentCancelled(acpSessionId);
+    }
+  }
+
   private async runPrompt(
     agent: AcpClient,
     acpSessionId: string,
@@ -3943,8 +3975,7 @@ export class BridgeServer {
       const result = await this.runPrompt(agent, acpSessionId, [
         { type: 'text', text: next.text },
       ]);
-      translator.recordPromptUsage(record, (result as { usage?: unknown } | undefined)?.usage);
-      translator.endTurn(record, turnOutcome(result, record));
+      this.finishAgentTurn(record, acpSessionId, translator, result);
     } catch (err) {
       translator.endTurn(record, { error: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -4740,7 +4771,12 @@ export class BridgeServer {
       agentName || PLACEHOLDER_BACKEND,
       // The agent's `session_info_update` title must reach the map too: whichever source
       // wins in memory, the map keeps the latest name for a restore.
-      (record) => this.persistTitle(record),
+      (rec) => this.persistTitle(rec),
+      // Lazily arm `--bridge-local-tap` only once a root session actually triggers or wakes a subagent.
+      (rec, hintChildUuid) => {
+        const agent = this.agents.get(rec.session.id);
+        if (agent) this.maybeRegisterLocalTapParent(rec, agent, hintChildUuid);
+      },
     );
     this.translators.set(record.session.id, translator);
     return translator;
@@ -4821,6 +4857,9 @@ export class BridgeServer {
     // would otherwise hand the tab straight back, which makes deleting look broken.
     this.deletedSessions.add(id);
     if (target.acpSessionId) this.deletedSessions.add(target.acpSessionId);
+    if (target.session.parentID === undefined && target.acpSessionId) {
+      this.localTap?.unregisterParent(target.acpSessionId);
+    }
     // And forget the pair, so the map cannot hand the deleted session back on a later run.
     this.sessionMap.forget(id, ...(target.acpSessionId ? [target.acpSessionId] : []));
     this.agents.delete(id);
@@ -5002,12 +5041,56 @@ export class BridgeServer {
     }
   }
 
+  private ensureLocalTap(): LocalSubagentTap | undefined {
+    if (!this.options.localSubagentTap || this.closing) return undefined;
+    if (!this.localTap) {
+      const appDataDir =
+        this.options.localSubagentTapDir ?? resolveAgyAppDataDir(this.options.args ?? []);
+      this.log(`[bridge] local tap activated (appDataDir=${appDataDir})`);
+      this.localTap = new LocalSubagentTap({
+        appDataDir,
+        startedAtMs: this.startedAtMs,
+        ...(this.options.localSubagentTapPollMs !== undefined
+          ? { pollIntervalMs: this.options.localSubagentTapPollMs }
+          : {}),
+        onChildEvent: (rootAcpSessionId, event) => {
+          const rootRecord = this.recordForAgentSession(rootAcpSessionId);
+          const agent = rootRecord ? this.agents.get(rootRecord.session.id) : undefined;
+          if (!rootRecord || !agent) return;
+          this.handleChildUpdate(rootAcpSessionId, agent, event, { readOnlyTap: true });
+        },
+        onLog: (line) => this.log(line),
+      });
+    }
+    return this.localTap;
+  }
+
+  private maybeRegisterLocalTapParent(
+    record: SessionRecord,
+    agent: AcpClient,
+    hintChildUuid?: string,
+  ): void {
+    if (
+      !this.options.localSubagentTap ||
+      record.session.parentID !== undefined ||
+      !record.acpSessionId ||
+      agent.capabilities.childSessionUpdates
+    ) {
+      return;
+    }
+    this.ensureLocalTap()?.registerParent(record.acpSessionId, hintChildUuid);
+  }
+
   private attachTranslator(record: SessionRecord, agent: AcpClient): AcpTranslator {
     const translator = this.translatorFor(
       record,
       agent.capabilities.agentName === 'unknown' ? this.launchName() : agent.capabilities.agentName,
     );
-    translator.setChildSessionUpdates(agent.capabilities.childSessionUpdates || Boolean(record.readOnlyTap));
+    translator.setChildSessionUpdates(
+      agent.capabilities.childSessionUpdates ||
+        Boolean(record.readOnlyTap) ||
+        Boolean(this.options.localSubagentTap),
+    );
     const prevAgent = this.wiredTranslators.get(record.session.id);
     if (prevAgent === agent && this.agentRouters.has(agent)) return translator;
     this.wiredTranslators.set(record.session.id, agent);
