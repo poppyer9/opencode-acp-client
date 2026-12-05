@@ -151,6 +151,7 @@ import {
 } from './session-map.js';
 import type { ChildSessionEvent } from './subagent-sessions.js';
 import { PACKAGE_NAME, PACKAGE_VERSION } from './upgrade.js';
+import { LocalSubagentTap, resolveAgyAppDataDir } from './local-subagent-tap.js';
 import { SseHub } from './sse.js';
 import { AcpTranslator } from './translate/events.js';
 import { buildPermissionRequestInfo } from './translate/permissions.js';
@@ -314,6 +315,12 @@ export interface BridgeServerOptions {
   outOfTurnIdleMs?: number;
   /** Override the paired `/agent` -> `/model` switch-time confirm window (default `1_500` ms) for tests. */
   pairSwitchWindowMs?: number;
+  /** Enable fork-only passive read-only local `transcript.jsonl` subagent tap (`--bridge-local-tap`). */
+  localSubagentTap?: boolean;
+  /** Override Antigravity `appDataDir` for `localSubagentTap` (defaults to `--app-data-dir` or `~/.gemini/antigravity-cli`). */
+  localSubagentTapDir?: string;
+  /** Override poll interval (ms) for `localSubagentTap` in tests. */
+  localSubagentTapPollMs?: number;
   onLog?: (line: string) => void;
 }
 
@@ -419,7 +426,11 @@ export class BridgeServer {
    * emitted once per pair, which is enough to explain the tab.
    */
   private readonly foreignUpdatesReported = new Set<string>();
-  private readonly outOfTurnTimers = new Map<string, ReturnType<typeof setTimeout>>();  private closing = false;
+  private readonly outOfTurnTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly startedAtMs = Date.now();
+  private localSubagentTapEnabled = false;
+  private localTap: LocalSubagentTap | null = null;
+  private closing = false;
   /**
    * The session the client is looking at, for the model catalog.
    *
@@ -500,6 +511,7 @@ export class BridgeServer {
     // (an agent workspace that does not exist yet) keeps its own spelling, which is the honest
     // fallback — inventing a normalisation for a path we cannot verify would be worse.
     this.options = { ...options, directory: normaliseSeparators(options.directory) };
+    this.localSubagentTapEnabled = Boolean(options.localSubagentTap);
     this.clientVersion = options.clientVersion ?? CLIENT_VERSION_HINT;
     this.sessionMap = new SessionMap((line) => this.log(line));
     this.projectRegistryPath = join(
@@ -657,6 +669,8 @@ export class BridgeServer {
     this.closing = true;
     for (const socket of this.upgradeSockets) socket.destroy();
     this.upgradeSockets.clear();
+    this.localTap?.close();
+    this.localTap = null;
     for (const timer of this.loadingNoticeTimers.values()) clearTimeout(timer);
     this.loadingNoticeTimers.clear();
     this.loadingNoticesEmitted.clear();
@@ -3361,7 +3375,15 @@ export class BridgeServer {
       // reason is the only other evidence of what happened. Only flag when a turn is
       // actually in flight; idle /interrupt still cancels pending forms cleanly.
       if (interrupted) record.interruptRequested = true;
-      agent?.cancel(record.acpSessionId ?? sessionId);
+      const parentRecord = record.session.parentID ? this.state.get(record.session.parentID) : undefined;
+      const parentCancelling = Boolean(parentRecord?.interruptRequested);
+      if (!record.readOnlyTap || (interrupted && !parentCancelling)) {
+        agent?.cancel(record.acpSessionId ?? sessionId);
+      }
+      if (interrupted && record.acpSessionId) {
+        if (record.readOnlyTap) this.localTap?.markChildInterrupted(record.acpSessionId);
+        else if (!record.session.parentID) this.localTap?.markParentCancelled(record.acpSessionId);
+      }
       // ACP's cancellation contract, in the order the spec states it: mark the
       // turn's unfinished tool calls cancelled, then answer everything the agent
       // is blocked on. Doing only the notification leaves a permission dialog and
@@ -4936,9 +4958,8 @@ export class BridgeServer {
         // reconciliation complete, right before sending the prompt to the agent.
         translator.snapshotTurnModel(record, assistant);
         const result = await this.runPrompt(agent, acpSessionId, kept);
-        translator.recordPromptUsage(record, (result as { usage?: unknown } | undefined)?.usage);
         this.log(`[bridge] prompt settled stopReason=${JSON.stringify((result as { stopReason?: string } | undefined)?.stopReason)}`);
-        translator.endTurn(record, turnOutcome(result, record));
+        this.finishAgentTurn(record, acpSessionId, translator, result);
       } catch (err) {
         const text = err instanceof Error ? err.message : String(err);
         if (text.includes('agent exited')) {
@@ -4964,6 +4985,20 @@ export class BridgeServer {
    * active ACP prompt` — which used to surface as a red line at the end of the new
    * reply. A cancel clears the agent's stale prompt; then the prompt runs once.
    */
+  private finishAgentTurn(
+    record: SessionRecord,
+    acpSessionId: string,
+    translator: AcpTranslator,
+    result: Awaited<ReturnType<AcpClient['prompt']>>,
+  ): void {
+    translator.recordPromptUsage(record, (result as { usage?: unknown } | undefined)?.usage);
+    const outcome = turnOutcome(result, record);
+    translator.endTurn(record, outcome);
+    if (outcome.interrupted && !record.session.parentID) {
+      this.localTap?.markParentCancelled(acpSessionId);
+    }
+  }
+
   private async runPrompt(
     agent: AcpClient,
     acpSessionId: string,
@@ -5059,8 +5094,7 @@ export class BridgeServer {
           ...promptParts({ text: ready.text, ...(ready.files && ready.files.length > 0 ? { files: ready.files } : {}) }),
         ];
         const result = await this.runPrompt(agent, acpSessionId, queuedBlocks);
-        translator.recordPromptUsage(record, (result as { usage?: unknown } | undefined)?.usage);
-        translator.endTurn(record, turnOutcome(result, record));
+        this.finishAgentTurn(record, acpSessionId, translator, result);
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
         if (startedTurn) {
@@ -5906,7 +5940,12 @@ export class BridgeServer {
       agentName || PLACEHOLDER_BACKEND,
       // The agent's `session_info_update` title must reach the map too: whichever source
       // wins in memory, the map keeps the latest name for a restore.
-      (record) => this.persistTitle(record),
+      (rec) => this.persistTitle(rec),
+      // Lazily arm `--bridge-local-tap` only once a root session actually triggers or wakes a subagent.
+      (rec, hintChildUuid) => {
+        const agent = this.agents.get(rec.session.id);
+        if (agent) this.maybeRegisterLocalTapParent(rec, agent, hintChildUuid);
+      },
     );
     this.translators.set(record.session.id, translator);
     return translator;
@@ -5992,6 +6031,9 @@ export class BridgeServer {
     // would otherwise hand the tab straight back, which makes deleting look broken.
     this.deletedSessions.add(id);
     if (mappedAcpId) this.deletedSessions.add(mappedAcpId);
+    if (target.session.parentID === undefined && target.acpSessionId) {
+      this.localTap?.unregisterParent(target.acpSessionId);
+    }
     // And forget the pair (plus its scoped `session sync` alias), so neither the map nor
     // `oc-acp-client session sync` can resurrect the deleted session on a later run without
     // poisoning other agents or directories that happen to share the same raw ACP id.
@@ -6241,12 +6283,68 @@ export class BridgeServer {
     }
   }
 
+  enableLocalSubagentTap(): void {
+    if (this.localSubagentTapEnabled) return;
+    this.localSubagentTapEnabled = true;
+    for (const [sessionId, translator] of this.translators) {
+      const record = this.state.get(sessionId);
+      const agent = this.agents.get(sessionId);
+      translator.setChildSessionUpdates(
+        Boolean(agent?.capabilities.childSessionUpdates) || Boolean(record?.readOnlyTap) || true,
+      );
+    }
+  }
+
+  private ensureLocalTap(): LocalSubagentTap | undefined {
+    if (!this.localSubagentTapEnabled || this.closing) return undefined;
+    if (!this.localTap) {
+      const appDataDir =
+        this.options.localSubagentTapDir ?? resolveAgyAppDataDir(this.options.args ?? []);
+      this.log(`[bridge] local tap activated (appDataDir=${appDataDir})`);
+      this.localTap = new LocalSubagentTap({
+        appDataDir,
+        startedAtMs: this.startedAtMs,
+        ...(this.options.localSubagentTapPollMs !== undefined
+          ? { pollIntervalMs: this.options.localSubagentTapPollMs }
+          : {}),
+        onChildEvent: (rootAcpSessionId, event) => {
+          const rootRecord = this.recordForAgentSession(rootAcpSessionId);
+          const agent = rootRecord ? this.agents.get(rootRecord.session.id) : undefined;
+          if (!rootRecord || !agent) return;
+          this.handleChildUpdate(rootAcpSessionId, agent, event, { readOnlyTap: true });
+        },
+        onLog: (line) => this.log(line),
+      });
+    }
+    return this.localTap;
+  }
+
+  private maybeRegisterLocalTapParent(
+    record: SessionRecord,
+    agent: AcpClient,
+    hintChildUuid?: string,
+  ): void {
+    if (
+      !this.localSubagentTapEnabled ||
+      record.session.parentID !== undefined ||
+      !record.acpSessionId ||
+      agent.capabilities.childSessionUpdates
+    ) {
+      return;
+    }
+    this.ensureLocalTap()?.registerParent(record.acpSessionId, hintChildUuid);
+  }
+
   private attachTranslator(record: SessionRecord, agent: AcpClient): AcpTranslator {
     const translator = this.translatorFor(
       record,
       agent.capabilities.agentName === 'unknown' ? this.launchName() : agent.capabilities.agentName,
     );
-    translator.setChildSessionUpdates(agent.capabilities.childSessionUpdates || Boolean(record.readOnlyTap));
+    translator.setChildSessionUpdates(
+      agent.capabilities.childSessionUpdates ||
+        Boolean(record.readOnlyTap) ||
+        this.localSubagentTapEnabled,
+    );
     const prevAgent = this.wiredTranslators.get(record.session.id);
     if (prevAgent === agent && this.agentRouters.has(agent)) return translator;
     this.wiredTranslators.set(record.session.id, agent);
