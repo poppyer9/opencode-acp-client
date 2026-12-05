@@ -955,6 +955,152 @@ describe('non-turn session updates do not start a turn', () => {
       expect(types()).toContain('session.execution.started');
     }
   });
+
+  it('opens a fresh assistant message and ordinal=0 when out-of-turn output arrives after endTurn', () => {
+    const { translator, record, events, state } = harness();
+    const firstMsgId = translator.beginTurn(record);
+    translator.apply(record, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'turn 1' } });
+    translator.endTurn(record);
+    expect(record.busy).toBe(false);
+
+    events.length = 0;
+    translator.apply(record, {
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: 'timer wakeup' },
+    });
+
+    expect(record.busy).toBe(true);
+    expect(record.messages).toHaveLength(2);
+    const secondMsgId = record.messages[1]!.id;
+    expect(secondMsgId).not.toBe(firstMsgId);
+    expect(events.map((e) => e.type)).toContain('session.execution.started');
+    const stepStarted = events.find((e) => e.type === 'session.step.started');
+    expect(stepStarted?.data).toMatchObject({ assistantMessageID: secondMsgId });
+    const textDelta = events.find((e) => e.type === 'session.text.delta');
+    expect(textDelta?.data).toMatchObject({
+      assistantMessageID: secondMsgId,
+      ordinal: 0,
+      delta: 'timer wakeup',
+    });
+
+    translator.endTurn(record);
+    expect(record.busy).toBe(false);
+    expect(state.partsOf(record, firstMsgId)).toHaveLength(1);
+    expect(state.partsOf(record, secondMsgId)).toHaveLength(1);
+  });
+
+  it('keeps isolated post-turn reasoning silent on the completed message and updates late aborted tools in place', () => {
+    const { translator, record, events, state } = harness();
+    const firstMsgId = translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call-hang',
+      title: 'bash',
+      kind: 'execute',
+      status: 'in_progress',
+      rawInput: { command: 'sleep 10' },
+    });
+    translator.endTurn(record, { interrupted: true });
+
+    events.length = 0;
+    translator.apply(record, {
+      sessionUpdate: 'agent_thought_chunk',
+      content: { type: 'text', text: 'late thought' },
+    });
+    translator.apply(record, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'call-hang',
+      status: 'failed',
+      rawOutput: { error: 'killed' },
+    });
+
+    expect(record.busy).toBe(false);
+    expect(record.messages).toHaveLength(1);
+    expect(events.some((e) => e.type === 'session.execution.started')).toBe(false);
+    expect(events.some((e) => e.type.startsWith('session.reasoning.'))).toBe(false);
+    expect(events.some((e) => e.type === 'session.tool.failed')).toBe(true);
+    const parts = state.partsOf(record, firstMsgId);
+    expect(parts.some((p) => p.type === 'reasoning' && p.text === 'late thought')).toBe(true);
+  });
+
+  it('closes open pre-tool prose at ordinal=0 when an in_progress blocking tool starts and opens post-tool prose at ordinal=1', () => {
+    const { translator, record, events } = harness();
+    translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: 'Before running check.' },
+    });
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'blocking-tool-1',
+      title: 'bash',
+      kind: 'execute',
+      status: 'in_progress',
+      rawInput: { command: 'sleep 1' },
+    });
+
+    const preToolEnd = events.find((e) => e.type === 'session.text.ended');
+    expect(preToolEnd?.data).toMatchObject({ ordinal: 0, text: 'Before running check.' });
+
+    translator.apply(record, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'blocking-tool-1',
+      status: 'completed',
+      rawOutput: { output: 'done' },
+    });
+    translator.apply(record, {
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: 'After check.' },
+    });
+    translator.endTurn(record);
+
+    const endedTexts = events
+      .filter((e) => e.type === 'session.text.ended')
+      .map((e) => e.data as { ordinal?: number; text?: string });
+    expect(endedTexts).toHaveLength(2);
+    expect(endedTexts[0]).toMatchObject({ ordinal: 0, text: 'Before running check.' });
+    expect(endedTexts[1]).toMatchObject({ ordinal: 1, text: 'After check.' });
+  });
+
+  it('scopes toolParts per session so beginTurn on session B does not clear session A active tools', () => {
+    const { translator, record: recordA, state, events } = harness();
+    const recordB = state.createSession(LOCATION);
+
+    translator.beginTurn(recordA);
+    translator.apply(recordA, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call-1',
+      title: 'bash',
+      kind: 'execute',
+      status: 'in_progress',
+      rawInput: { command: 'echo A' },
+    });
+
+    const createdId = (
+      events.find((e) => e.type === 'session.tool.called')?.data as { id?: string } | undefined
+    )?.id;
+    expect(createdId).toBeTruthy();
+
+    translator.beginTurn(recordB);
+    translator.endTurn(recordB);
+    translator.beginTurn(recordB);
+
+    events.length = 0;
+    translator.apply(recordA, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'call-1',
+      status: 'completed',
+      rawOutput: 'ok-A',
+    });
+
+    expect(events.some((e) => e.type === 'session.tool.called')).toBe(false);
+    const succeeded = events.find((e) => e.type === 'session.tool.success');
+    expect(succeeded?.data).toMatchObject({
+      sessionID: recordA.session.id,
+      id: createdId,
+      content: [{ type: 'text', text: 'ok-A' }],
+    });
+  });
 });
 
 describe('prompt usage accounting', () => {
@@ -1616,5 +1762,59 @@ describe('BridgeState normalization and metadata.files synthesis', () => {
         },
       },
     });
+  });
+
+  it('assigns zero-based per-message ordinal to text and reasoning lifecycle events', () => {
+    const { translator, record, events } = harness();
+    translator.beginTurn(record);
+    translator.apply(record, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 't0' } });
+    translator.apply(record, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'p0a' } });
+    translator.apply(record, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'p0b' } });
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'c1',
+      title: 'read',
+      kind: 'read',
+      status: 'completed',
+      rawInput: { path: 'a.ts' },
+    });
+    translator.apply(record, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 't1' } });
+    translator.apply(record, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'p1' } });
+    translator.endTurn(record);
+
+    const textEvents = events
+      .filter((e) => e.type.startsWith('session.text.'))
+      .map((e) => ({ type: e.type, ordinal: (e.data as { ordinal?: number }).ordinal }));
+    expect(textEvents).toEqual([
+      { type: 'session.text.started', ordinal: 0 },
+      { type: 'session.text.delta', ordinal: 0 },
+      { type: 'session.text.delta', ordinal: 0 },
+      { type: 'session.text.ended', ordinal: 0 },
+      { type: 'session.text.started', ordinal: 1 },
+      { type: 'session.text.delta', ordinal: 1 },
+      { type: 'session.text.ended', ordinal: 1 },
+    ]);
+
+    const reasoningEvents = events
+      .filter((e) => e.type.startsWith('session.reasoning.'))
+      .map((e) => ({ type: e.type, ordinal: (e.data as { ordinal?: number }).ordinal }));
+    expect(reasoningEvents).toEqual([
+      { type: 'session.reasoning.started', ordinal: 0 },
+      { type: 'session.reasoning.delta', ordinal: 0 },
+      { type: 'session.reasoning.ended', ordinal: 0 },
+      { type: 'session.reasoning.started', ordinal: 1 },
+      { type: 'session.reasoning.delta', ordinal: 1 },
+      { type: 'session.reasoning.ended', ordinal: 1 },
+    ]);
+
+    events.length = 0;
+    translator.beginTurn(record);
+    translator.apply(record, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'next turn' } });
+    translator.endTurn(record);
+    expect(
+      events
+        .filter((e) => e.type.startsWith('session.text.'))
+        .map((e) => (e.data as { ordinal?: number }).ordinal),
+    ).toEqual([0, 0, 0]);
   });
 });

@@ -16,6 +16,7 @@ const servers: BridgeServer[] = [];
 async function start(
   env: Record<string, string> = {},
   resumeSession?: string,
+  extra: Record<string, unknown> = {},
 ): Promise<{ url: string; server: BridgeServer }> {
   const server = new BridgeServer({
     command: process.execPath,
@@ -25,6 +26,7 @@ async function start(
     env,
     onLog: () => {},
     ...(resumeSession ? { resumeSession } : {}),
+    ...extra,
   });
   servers.push(server);
   const { host, port } = await server.listen();
@@ -793,6 +795,94 @@ describe('rich permission prompts', () => {
       }
     } finally {
       reader.close();
+    }
+  });
+});
+
+describe('out-of-turn wakeups', () => {
+  it('settles out-of-turn wakeup bursts to idle after tools finish and drains queued prompts', async () => {
+    const { url } = await start(
+      {
+        FAKE_ACP_REPLY: 'TURN_ONE_OK',
+        FAKE_ACP_OUT_OF_TURN_DELAY_MS: '40',
+        FAKE_ACP_OUT_OF_TURN_TOOL_MS: '120',
+        FAKE_ACP_OUT_OF_TURN_TEXT: 'TIMER_TICK_DONE',
+      },
+      undefined,
+      { outOfTurnIdleMs: 60 },
+    );
+    const session = await createSession(url);
+    const stream = openStream(url);
+    await stream.ready;
+    try {
+      await prompt(url, session, 'turn one');
+      await stream.until((types) => types.filter((t) => t === 'session.execution.succeeded').length >= 1);
+
+      // Wait for the out-of-turn tool to start, then queue a user prompt mid-wakeup.
+      await stream.until((types) => types.filter((t) => t === 'session.execution.started').length >= 2);
+      await stream.until((types) => types.includes('session.tool.input.started'));
+
+      // The out-of-turn turn must NOT settle while its tool is still running.
+      expect(stream.events.filter((e) => e.type === 'session.execution.succeeded')).toHaveLength(1);
+
+      await prompt(url, session, 'after timer');
+
+      // Once the out-of-turn tool finishes + quiescence elapses, the wakeup settles (succeeded #2),
+      // and the queued prompt automatically delivers and settles (succeeded #3).
+      await stream.until((types) => types.filter((t) => t === 'session.execution.succeeded').length >= 3, 4_000);
+      expect(stream.events.filter((e) => e.type === 'session.execution.succeeded').length).toBeGreaterThanOrEqual(3);
+
+      const active = (await (await fetch(`${url}/api/session/active`)).json()) as { data: Record<string, unknown> };
+      expect(active.data).toEqual({});
+
+      const messages = (await (await fetch(`${url}/api/session/${session}/message`)).json()) as {
+        data: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>;
+      };
+      const allText = messages.data
+        .flatMap((m) => m.content ?? [])
+        .filter((p) => p.type === 'text')
+        .map((p) => p.text ?? '')
+        .join('\n');
+      expect(allText).toContain('TIMER_TICK_DONE');
+      expect(allText).toContain('TURN_ONE_OK');
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('interrupts an active out-of-turn wakeup immediately on POST /interrupt', async () => {
+    const { url } = await start(
+      {
+        FAKE_ACP_REPLY: 'TURN_ONE_OK',
+        FAKE_ACP_OUT_OF_TURN_DELAY_MS: '40',
+        FAKE_ACP_OUT_OF_TURN_TOOL_MS: '4000',
+        FAKE_ACP_OUT_OF_TURN_TEXT: 'SHOULD_NOT_ARRIVE',
+      },
+      undefined,
+      { outOfTurnIdleMs: 60 },
+    );
+    const session = await createSession(url);
+    const stream = openStream(url);
+    await stream.ready;
+    try {
+      await prompt(url, session, 'turn one');
+      await stream.until((types) => types.filter((t) => t === 'session.execution.succeeded').length >= 1);
+      await stream.until((types) => types.includes('session.tool.input.started'));
+
+      const interruptRes = await fetch(`${url}/api/session/${session}/interrupt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      expect(interruptRes.status).toBe(200);
+      expect(await interruptRes.json()).toMatchObject({ interrupted: true });
+
+      await stream.until((types) => types.includes('session.execution.interrupted'), 4_000);
+      expect(stream.events.some((e) => e.type === 'session.execution.interrupted')).toBe(true);
+      const active = (await (await fetch(`${url}/api/session/active`)).json()) as { data: Record<string, unknown> };
+      expect(active.data).toEqual({});
+    } finally {
+      stream.close();
     }
   });
 });

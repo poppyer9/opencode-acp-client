@@ -348,8 +348,8 @@ honest, v2 is what renders.
 | `session.usage.updated` | `{sessionID, cost, tokens}` |
 | `session.step.started` | `{sessionID, assistantMessageID, agent, model}` — **the only event that creates the assistant row** |
 | `session.execution.started` / `.succeeded` / `.failed` | `{sessionID}` |
-| `session.text.started` / `.delta` / `.ended` | `{sessionID, assistantMessageID[, delta\|text]}` |
-| `session.reasoning.started` / `.delta` / `.ended` | same |
+| `session.text.started` / `.delta` / `.ended` | `{sessionID, assistantMessageID, ordinal[, delta\|text]}` |
+| `session.reasoning.started` / `.delta` / `.ended` | `{sessionID, assistantMessageID, ordinal[, delta\|text]}` |
 | `session.tool.input.started` | `{sessionID, assistantMessageID, id, name}` — **creates the tool row** |
 | `session.tool.input.delta` / `.ended` | `{…, delta}` / `{…, text}` |
 | `session.tool.called` / `.success` / `.failed` | `{…, id, executed, …}` |

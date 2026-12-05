@@ -53,6 +53,8 @@ export interface TranslateSink {
 interface StreamPartState {
   partId: string;
   text: string;
+  /** Zero-based index among emitted parts of this kind within `messageId` (unset for silent late reasoning). */
+  ordinal?: number;
 }
 
 /** Mirrors the single agent `/api/agent` advertises (ACP has no agent list). */
@@ -112,6 +114,8 @@ function zeroTokens(): TokenUsageInfo {
 export class AcpTranslator {
   /** Per session+message+kind cursor for the currently open streaming part. */
   private readonly openParts = new Map<string, StreamPartState>();
+  /** Next 0-based `ordinal` per session+message+kind (`text` / `reasoning`). */
+  private readonly partOrdinals = new Map<string, number>();
   /** Latest ACP `usage_update` context occupancy per session, used only as fallback for non-`PromptResponse.usage` agents. */
   private readonly lastContextTokens = new Map<string, TokenUsageInfo>();
   /** Per-turn billing tokens from `PromptResponse.usage`, cleared on `beginTurn`/`endTurn`. */
@@ -150,6 +154,8 @@ export class AcpTranslator {
   private readonly childMeta = new Map<string, Record<string, unknown>>();
   /** Provisional assistant message id per session for the current turn. */
   private readonly activeMessage = new Map<string, string>();
+  /** Last completed assistant message id per session (used only for quiet post-turn thought/tool updates). */
+  private readonly lastMessage = new Map<string, string>();
   /** Assistant rows whose `session.step.started` has been emitted. */
   private readonly stepEmitted = new Set<string>();
   /** Prompt dispatch time per session, used as the step's `started`. */
@@ -213,7 +219,7 @@ export class AcpTranslator {
     if (input && typeof input === 'object' && !Array.isArray(input)) {
       (input as Record<string, unknown>)['description'] = text;
     }
-    const partId = this.toolParts.get(card.callId);
+    const partId = this.toolParts.get(this.toolPartKey(record.session.id, card.callId));
     const messageId = this.activeMessage.get(record.session.id);
     if (!partId || !messageId) return;
     this.sink.emit({
@@ -330,12 +336,14 @@ export class AcpTranslator {
       time: { created: Date.now() },
     };
     this.state.addMessage(record, message);
+    this.lastMessage.delete(record.session.id);
     this.activeMessage.set(record.session.id, messageId);
     this.turnStartedAt.set(record.session.id, Date.now());
     this.stepEmitted.delete(messageId);
     record.busy = true;
-    this.openParts.clear();
-    this.toolParts.clear();
+    this.clearSessionPrefix(this.openParts, record.session.id);
+    this.clearSessionPrefix(this.partOrdinals, record.session.id);
+    this.clearSessionPrefix(this.toolParts, record.session.id);
     this.turnPromptTokens.delete(record.session.id);
     this.turnSawUsageUpdate.delete(record.session.id);
 
@@ -524,6 +532,19 @@ export class AcpTranslator {
       data: { sessionID: record.session.id, status: 'idle' },
       location: this.location,
     });
+    if (messageId) this.lastMessage.set(record.session.id, messageId);
+    this.activeMessage.delete(record.session.id);
+    this.clearSessionPrefix(this.openParts, record.session.id);
+    this.clearSessionPrefix(this.partOrdinals, record.session.id);
+  }
+
+  /** True when the session's active turn still has a tool call in `pending` or `running` state. */
+  hasOpenToolCalls(record: SessionRecord): boolean {
+    const messageId = this.activeMessage.get(record.session.id);
+    if (!messageId) return false;
+    return this.state
+      .partsOf(record, messageId)
+      .some((part) => part.type === 'tool' && (part.state.status === 'pending' || part.state.status === 'running'));
   }
 
   /** Handle one ACP `session/update`. */
@@ -537,20 +558,26 @@ export class AcpTranslator {
     if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
       record.meta = { ...record.meta, ...(meta as Record<string, unknown>) };
     }
-    const messageId = () => this.activeMessage.get(record.session.id) ?? this.ensureMessage(record);
     switch (update.sessionUpdate) {
-      case UPDATE.agentMessageChunk:
-        this.appendText(record, messageId(), update, 'text');
+      case UPDATE.agentMessageChunk: {
+        const messageId = this.activeMessage.get(record.session.id) ?? this.ensureMessage(record);
+        this.appendText(record, messageId, update, 'text');
         return;
-      case UPDATE.agentThoughtChunk:
-        this.appendText(record, messageId(), update, 'reasoning');
+      }
+      case UPDATE.agentThoughtChunk: {
+        const messageId =
+          this.activeMessage.get(record.session.id) ??
+          this.lastMessage.get(record.session.id) ??
+          this.ensureMessage(record);
+        this.appendText(record, messageId, update, 'reasoning');
         return;
+      }
       case UPDATE.userMessageChunk:
         // Already rendered when /prompt was accepted.
         return;
       case UPDATE.toolCall:
       case UPDATE.toolCallUpdate:
-        this.applyToolCall(record, messageId(), update);
+        this.applyToolCall(record, update);
         return;
       case UPDATE.plan:
         this.applyPlan(record, update);
@@ -750,7 +777,7 @@ export class AcpTranslator {
   /** Read-only snapshot of an active tool call for permission linkage (`source`, input, metadata). */
   activeToolContext(record: SessionRecord, toolCallId: string | undefined): ActiveToolContext | undefined {
     if (!toolCallId) return undefined;
-    const partId = this.toolParts.get(toolCallId);
+    const partId = this.toolParts.get(this.toolPartKey(record.session.id, toolCallId));
     const part = partId ? this.state.findPart(record, partId) : undefined;
     const toolPart = part?.type === 'tool' ? part : undefined;
     const messageId = toolPart?.messageID ?? this.activeMessage.get(record.session.id);
@@ -857,6 +884,17 @@ export class AcpTranslator {
 
   // ---------------------------------------------------------------- internals
 
+  private toolPartKey(sessionId: string, callId: string): string {
+    return `${sessionId}/${callId}`;
+  }
+
+  private clearSessionPrefix(map: Map<string, unknown>, sessionId: string): void {
+    const prefix = `${sessionId}/`;
+    for (const key of map.keys()) {
+      if (key.startsWith(prefix)) map.delete(key);
+    }
+  }
+
   private ensureMessage(record: SessionRecord): string {
     return this.beginTurn(record);
   }
@@ -883,6 +921,12 @@ export class AcpTranslator {
     return '';
   }
 
+  /** Flush/close any currently open streaming text or reasoning parts before a blocking dialog. */
+  flushOpenTextParts(record: SessionRecord): void {
+    const messageId = this.activeMessage.get(record.session.id);
+    if (messageId) this.closeOpenTextParts(record, messageId);
+  }
+
   private closeOpenTextParts(
     record: SessionRecord,
     messageId: string,
@@ -897,14 +941,18 @@ export class AcpTranslator {
       if (existing && (existing.type === 'text' || existing.type === 'reasoning')) {
         existing.time = { ...existing.time, end: Date.now() };
         this.emitPartUpdated(record, messageId, existing);
-        this.sink.emit({
-          type: existing.type === 'text' ? EVENT.textEnded : EVENT.reasoningEnded,
-          data:
-            existing.type === 'text'
-              ? { sessionID: record.session.id, assistantMessageID: messageId, text: existing.text }
-              : { sessionID: record.session.id, assistantMessageID: messageId, text: existing.text },
-          location: this.location,
-        });
+        if (open.ordinal !== undefined) {
+          this.sink.emit({
+            type: existing.type === 'text' ? EVENT.textEnded : EVENT.reasoningEnded,
+            data: {
+              sessionID: record.session.id,
+              assistantMessageID: messageId,
+              ordinal: open.ordinal,
+              text: existing.text,
+            },
+            location: this.location,
+          });
+        }
       }
       this.openParts.delete(key);
     }
@@ -928,9 +976,16 @@ export class AcpTranslator {
     const late = !record.busy;
     this.closeOpenTextParts(record, messageId, kind);
     const key = `${record.session.id}/${messageId}/${kind}`;
+    const ordinalKey = key;
+    const isSilentLateReasoning = late && kind === 'reasoning';
     let open = this.openParts.get(key);
     if (!open) {
-      open = { partId: this.state.newId('prt'), text: '' };
+      let ordinal: number | undefined;
+      if (!isSilentLateReasoning) {
+        ordinal = this.partOrdinals.get(ordinalKey) ?? 0;
+        this.partOrdinals.set(ordinalKey, ordinal + 1);
+      }
+      open = { partId: this.state.newId('prt'), text: '', ordinal };
       this.openParts.set(key, open);
     }
     open.text += text;
@@ -957,7 +1012,7 @@ export class AcpTranslator {
           };
 
     const { created } = this.state.upsertPart(record, messageId, part);
-    if (late && kind === 'reasoning') {
+    if (isSilentLateReasoning) {
       if (created) this.log('[bridge] late reasoning recorded without a UI event (the turn has ended)');
       return;
     }
@@ -985,6 +1040,7 @@ export class AcpTranslator {
         data: {
           sessionID: record.session.id,
           assistantMessageID: messageId,
+          ordinal: open.ordinal,
           ...(kind === 'reasoning' ? { state: {} } : {}),
         },
         location: this.location,
@@ -992,15 +1048,19 @@ export class AcpTranslator {
     }
     this.sink.emit({
       type: kind === 'text' ? EVENT.textDelta : EVENT.reasoningDelta,
-      data: { sessionID: record.session.id, assistantMessageID: messageId, delta: text },
+      data: {
+        sessionID: record.session.id,
+        assistantMessageID: messageId,
+        ordinal: open.ordinal,
+        delta: text,
+      },
       location: this.location,
     });
 
     this.emitPartUpdated(record, messageId, part);
   }
 
-  private applyToolCall(record: SessionRecord, messageId: string, update: SessionUpdate): void {
-    this.ensureStep(record, messageId);
+  private applyToolCall(record: SessionRecord, update: SessionUpdate): void {
     const callId = String(update['toolCallId'] ?? '');
     if (!callId) return;
 
@@ -1061,7 +1121,8 @@ export class AcpTranslator {
     const merged = mergeToolInput(previous, raw);
     if (merged !== undefined) this.toolInputs.set(callId, merged);
 
-    const partId = this.toolParts.get(callId);
+    const toolKey = this.toolPartKey(record.session.id, callId);
+    const partId = this.toolParts.get(toolKey);
     const existing = partId ? this.state.findPart(record, partId) : undefined;
     const lastInput = existing?.type === 'tool' ? existing.state.input : undefined;
     // ACP: "All fields except `toolCallId` are optional in updates. Only the fields being
@@ -1086,6 +1147,9 @@ export class AcpTranslator {
     // placeholder: opencode fills in the command/query with the next update. Creating
     // the row now (or locking `toolNames` on it) would freeze that placeholder into the TUI's card.
     if (!existing && status === 'pending' && isPartialToolInput(merged)) return;
+
+    const messageId = existing?.messageID ?? this.activeMessage.get(record.session.id) ?? this.ensureMessage(record);
+    this.ensureStep(record, messageId);
 
     // ★ The name is decided HERE, after the input is known and non-partial, because the input is
     // the most reliable signal an adapter gives us (see `inferToolName`). It is still fixed at
@@ -1113,7 +1177,7 @@ export class AcpTranslator {
     if (!id) {
       this.closeOpenTextParts(record, messageId);
       id = this.state.newId('prt');
-      this.toolParts.set(callId, id);
+      this.toolParts.set(toolKey, id);
     }
     const mergedMetadata = {
       ...presentation.metadata,

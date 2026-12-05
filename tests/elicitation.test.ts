@@ -10,10 +10,111 @@
  * answer would silently not match the agent's schema, and the agent has no way to
  * tell that from a good answer — so it must be an explicit error instead.
  */
-import { describe, expect, it } from 'vitest';
+import { get as httpGet, type IncomingMessage } from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
 
-import { formFromElicitation } from '../src/server.js';
+import { BridgeServer, formFromElicitation } from '../src/server.js';
 import type { ElicitationRequest } from '../src/acp/types.js';
+
+const FAKE_AGENT = fileURLToPath(new URL('./fake-acp-agent.mjs', import.meta.url));
+const servers: BridgeServer[] = [];
+
+afterEach(async () => {
+  while (servers.length) await servers.pop()?.close();
+});
+
+interface StreamEvent {
+  type: string;
+  data: unknown;
+}
+
+function subscribeSse(url: string): {
+  events: StreamEvent[];
+  ready: Promise<void>;
+  until: (predicate: (events: StreamEvent[]) => boolean, timeoutMs?: number) => Promise<StreamEvent[]>;
+  close: () => void;
+} {
+  const events: StreamEvent[] = [];
+  const waiters: Array<() => void> = [];
+  let buffer = '';
+  let response: IncomingMessage | undefined;
+  let markReady: () => void = () => {};
+  const ready = new Promise<void>((resolve) => {
+    markReady = resolve;
+  });
+
+  const request = httpGet(`${url}/api/event`, {}, (incoming) => {
+    response = incoming;
+    markReady();
+    incoming.setEncoding('utf8');
+    incoming.on('data', (chunk: string) => {
+      buffer += chunk;
+      let index = buffer.indexOf('\n\n');
+      while (index >= 0) {
+        const frame = buffer.slice(0, index);
+        buffer = buffer.slice(index + 2);
+        const line = frame.split('\n').find((l) => l.startsWith('data: '));
+        if (line) {
+          try {
+            events.push(JSON.parse(line.slice(6)) as StreamEvent);
+          } catch {
+            /* split frame */
+          }
+        }
+        for (const wake of waiters.splice(0)) wake();
+        index = buffer.indexOf('\n\n');
+      }
+    });
+  });
+  request.on('error', () => {});
+
+  return {
+    events,
+    ready,
+    async until(predicate, timeoutMs = 10_000) {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate(events) && Date.now() < deadline) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 25);
+          waiters.push(() => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+      return events;
+    },
+    close() {
+      response?.destroy();
+      request.destroy();
+    },
+  };
+}
+
+async function startBridge(env: Record<string, string>): Promise<string> {
+  const server = new BridgeServer({
+    command: process.execPath,
+    args: [FAKE_AGENT],
+    directory: process.cwd(),
+    port: 0,
+    env,
+    onLog: () => {},
+  });
+  servers.push(server);
+  const { host, port } = await server.listen();
+  return `http://${host}:${port}`;
+}
+
+async function createSession(url: string): Promise<string> {
+  const res = await fetch(`${url}/api/session`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  });
+  expect(res.status).toBe(200);
+  return ((await res.json()) as { data: { id: string } }).data.id;
+}
 
 const form = (
   properties: Record<string, unknown>,
@@ -266,5 +367,124 @@ describe('formFromElicitation', () => {
     } catch (err) {
       expect((err as { code?: number }).code).toBe(-32602);
     }
+  });
+});
+
+describe('pre-dialog text flushing', () => {
+  async function runDialogTurn(options: {
+    env: Record<string, string>;
+    prompt: string;
+    dialogEvent: 'form.created' | 'permission.asked';
+    kind: 'form' | 'permission';
+    replyBody: Record<string, unknown>;
+  }) {
+    const url = await startBridge(options.env);
+    const sessionId = await createSession(url);
+    const stream = subscribeSse(url);
+    await stream.ready;
+
+    const promptRes = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: options.prompt }),
+    });
+    expect(promptRes.status).toBe(200);
+
+    await stream.until((events) => events.some((e) => e.type === options.dialogEvent));
+    const dialogIndex = stream.events.findIndex((e) => e.type === options.dialogEvent);
+    const beforeDialog = stream.events.slice(0, dialogIndex);
+
+    const pending = (await (await fetch(`${url}/api/session/${sessionId}/${options.kind}`)).json()) as {
+      data: Array<{ id: string }>;
+    };
+    const dialogId = pending.data[0]!.id;
+    const replyRes = await fetch(`${url}/api/session/${sessionId}/${options.kind}/${dialogId}/reply`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(options.replyBody),
+    });
+    expect(replyRes.status).toBe(204);
+
+    await stream.until((events) => events.some((e) => e.type === 'session.execution.succeeded'));
+    stream.close();
+    return { sessionId, beforeDialog, allEvents: stream.events };
+  }
+
+  it('closes open text parts before emitting form.created and starts a fresh ordinal afterward', async () => {
+    const { sessionId, beforeDialog, allEvents } = await runDialogTurn({
+      env: { FAKE_ACP_ELICIT: 'form', FAKE_ACP_PRE_ELICIT_TEXT: 'Proposed slices before form' },
+      prompt: 'ask me',
+      dialogEvent: 'form.created',
+      kind: 'form',
+      replyBody: { answer: { strategy: 'balanced' } },
+    });
+
+    const textEnded = beforeDialog.find((e) => e.type === 'session.text.ended');
+    expect(textEnded?.data).toMatchObject({
+      sessionID: sessionId,
+      ordinal: 0,
+      text: 'Proposed slices before form',
+    });
+
+    const endedTexts = allEvents
+      .filter((e) => e.type === 'session.text.ended')
+      .map((e) => e.data as { ordinal?: number; text?: string });
+    expect(endedTexts).toHaveLength(2);
+    expect(endedTexts[0]).toMatchObject({ ordinal: 0, text: 'Proposed slices before form' });
+    expect(endedTexts[1]?.ordinal).toBe(1);
+    expect(endedTexts[1]?.text).toContain('ELICIT');
+    expect(endedTexts[1]?.text).not.toContain('Proposed slices before form');
+  });
+
+  it('closes open reasoning parts alongside text before emitting form.created', async () => {
+    const { sessionId, beforeDialog } = await runDialogTurn({
+      env: {
+        FAKE_ACP_ELICIT: 'form',
+        FAKE_ACP_PRE_ELICIT_REASONING: '1',
+        FAKE_ACP_PRE_ELICIT_TEXT: 'Proposed slices before form',
+      },
+      prompt: 'think then ask',
+      dialogEvent: 'form.created',
+      kind: 'form',
+      replyBody: { answer: { strategy: 'balanced' } },
+    });
+
+    const reasoningEnded = beforeDialog.find((e) => e.type === 'session.reasoning.ended');
+    expect(reasoningEnded?.data).toMatchObject({
+      sessionID: sessionId,
+      ordinal: 0,
+      text: 'Evaluating approach before form.',
+    });
+    const textEnded = beforeDialog.find((e) => e.type === 'session.text.ended');
+    expect(textEnded?.data).toMatchObject({
+      sessionID: sessionId,
+      ordinal: 0,
+      text: 'Proposed slices before form',
+    });
+  });
+
+  it('closes open text parts before emitting permission.asked and starts a fresh ordinal afterward', async () => {
+    const { sessionId, beforeDialog, allEvents } = await runDialogTurn({
+      env: { FAKE_ACP_PERMISSION: 'allow', FAKE_ACP_PRE_PERMISSION_TEXT: 'About to run a check' },
+      prompt: 'check permission',
+      dialogEvent: 'permission.asked',
+      kind: 'permission',
+      replyBody: { decision: 'once' },
+    });
+
+    const textEnded = beforeDialog.find((e) => e.type === 'session.text.ended');
+    expect(textEnded?.data).toMatchObject({
+      sessionID: sessionId,
+      ordinal: 0,
+      text: 'About to run a check',
+    });
+
+    const endedTexts = allEvents
+      .filter((e) => e.type === 'session.text.ended')
+      .map((e) => e.data as { ordinal?: number; text?: string });
+    expect(endedTexts).toHaveLength(2);
+    expect(endedTexts[0]).toMatchObject({ ordinal: 0, text: 'About to run a check' });
+    expect(endedTexts[1]?.ordinal).toBe(1);
+    expect(endedTexts[1]?.text).not.toContain('About to run a check');
   });
 });

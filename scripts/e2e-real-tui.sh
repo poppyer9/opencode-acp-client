@@ -87,9 +87,9 @@ if [ "$MODE" = "cancel" ]; then
   # threw inside opencode v2.3's client and swallowed `session.execution.interrupted`.
   FAKE_ENV="${FAKE_ENV:-FAKE_ACP_HANG=1 FAKE_ACP_HANG_TOOL=1 FAKE_ACP_MODELS=1}"
 elif [ "$MODE" = "form" ]; then
-  # The agent asks for structured input and waits; the turn can only finish if
-  # the answer really got back to it.
-  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_SCENARIO=elicit-form FAKE_ACP_MODELS=1}"
+  # The agent streams pre-form tools + prose, asks for structured input and waits,
+  # and pushes an out-of-turn wakeup after Turn 1 settles.
+  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_SCENARIO=elicit-form FAKE_ACP_MODELS=1 FAKE_ACP_PRE_ELICIT_TOOLS=1 FAKE_ACP_PRE_ELICIT_TEXT=PROSE_BEFORE_FORM_OK FAKE_ACP_OUT_OF_TURN_DELAY_MS=200 FAKE_ACP_OUT_OF_TURN_TEXT=OUT_OF_TURN_WAKEUP_OK}"
 elif [ "$MODE" = "permission" ]; then
   # The agent asks and *waits*, so the turn can only finish if the keystrokes
   # actually reached it — that is what makes this a test of the dialog rather
@@ -823,6 +823,8 @@ if [ "$MODE" = "form" ]; then
   ok "the form rendered"
   printf '%s' "$PANE_FORM" | grep -q 'balanced' && ok "both options are on screen" \
     || fail "the option list is incomplete on screen"
+  printf '%s' "$PANE_FORM" | grep -q 'PROSE_BEFORE_FORM_OK' && ok "pre-form multi-step prose is visible while the form is open" \
+    || fail "pre-form multi-step prose was hidden while the form was open"
 
   # The submit gesture, established by pressing keys one at a time and reading the
   # hint line after each (the form is a small state machine):
@@ -914,6 +916,23 @@ if [ "$MODE" = "form" ]; then
     | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("data") or []))' 2>/dev/null || echo '?')"
   [ "$PENDING" = "0" ] && ok "no form is left pending" || fail "a form is still pending (count=$PENDING)"
   save_pane form-answered "$(tmux capture-pane -p -t "$CLIENT")"
+
+  wait_for_pane 'OUT_OF_TURN_WAKEUP_OK' 'the out-of-turn wakeup' 15 \
+    && ok "out-of-turn wakeup prose rendered live" \
+    || fail "out-of-turn wakeup prose did not render live"
+  ACTIVE_SESSIONS="?"
+  for _ in $(seq 1 25); do
+    ACTIVE_SESSIONS="$(curl -s -m 5 "$URL/api/session/active" \
+      | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("data") or {}))' 2>/dev/null || echo '?')"
+    [ "$ACTIVE_SESSIONS" = "0" ] && break
+    sleep 0.2
+  done
+  OUT_PANE="$(tmux capture-pane -p -t "$CLIENT")"
+  FOOTER_COUNT="$(printf '%s\n' "$OUT_PANE" | grep -c 'Fake-Acp · Fake One ·' || true)"
+  save_pane form-out-of-turn "$OUT_PANE"
+  [ "$ACTIVE_SESSIONS" = "0" ] && [ "$FOOTER_COUNT" -ge 2 ] \
+    && ok "out-of-turn wakeup settled back to idle (active=$ACTIVE_SESSIONS footers=$FOOTER_COUNT)" \
+    || fail "out-of-turn wakeup did not settle cleanly (active=$ACTIVE_SESSIONS footers=$FOOTER_COUNT)"
 
   # ★ The dismiss gesture: Esc. The shipped client (v2.0.28+, measured again on
   # 2.0.29/2.0.30) cancels with `DELETE /api/session/:id/form/:fid` — a spelling this

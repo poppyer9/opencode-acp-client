@@ -217,6 +217,8 @@ export interface BridgeServerOptions {
   stalePromptRetryDelayMs?: number;
   /** Override the startup prefetch focus-gap window (default `1_000` ms) for tests. */
   focusGapMs?: number;
+  /** Override the out-of-turn wakeup quiescence settle delay (default `300` ms) for tests. */
+  outOfTurnIdleMs?: number;
   onLog?: (line: string) => void;
 }
 
@@ -290,8 +292,10 @@ export class BridgeServer {
   private readLoad: { sessionId: string; startedAt: number; done: Promise<void> } | null = null;
   private readLoadGrant: ReadLoadWaiter | null = null;
   private readonly readLoadWaiters: ReadLoadWaiter[] = [];
+  private static readonly OUT_OF_TURN_IDLE_MS = 300;
   private readonly loadingNoticesEmitted = new Set<string>();
   private readonly loadingNoticeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly outOfTurnTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private closing = false;
   /**
    * The session the client is looking at, for the model catalog.
@@ -417,6 +421,8 @@ export class BridgeServer {
     for (const timer of this.loadingNoticeTimers.values()) clearTimeout(timer);
     this.loadingNoticeTimers.clear();
     this.loadingNoticesEmitted.clear();
+    for (const timer of this.outOfTurnTimers.values()) clearTimeout(timer);
+    this.outOfTurnTimers.clear();
     this.hub.closeAll();
     while (this.readLoadWaiters.length > 0) {
       this.readLoadWaiters.shift()?.wake();
@@ -1894,6 +1900,7 @@ export class BridgeServer {
       this.sessionMap.flush();
       this.agents.delete(record.session.id);
       this.translators.delete(record.session.id);
+      this.clearOutOfTurnTimer(record.session.id);
       this.state.removeSession(record.session.id);
       // Tell the agent, then dispose — in that order, in one chain. Firing the
       // request and calling dispose() separately raced: dispose won, the client was
@@ -2259,6 +2266,10 @@ export class BridgeServer {
         this.log(
           `[bridge] abort: closed ${tools} tool call(s), ${permissions} permission(s), ${forms} form(s)`,
         );
+      }
+      if (!this.promptsInFlight.has(record.session.id) && record.busy && agent) {
+        this.clearOutOfTurnTimer(record.session.id);
+        this.settleOutOfTurn(record, agent, { interrupted: true });
       }
       // `session.interrupt` is specified as `200 {interrupted: boolean}`. Answering
       // 204 made the real TUI log an unhandled rejection (`UnexpectedStatus: 204`)
@@ -3807,6 +3818,7 @@ export class BridgeServer {
     // Serialize the agent's prompts: ACP allows one active prompt per session, and
     // two requests can both pass the `busy` check while the first waits on
     // `ensureAgent` (that await yields).
+    this.clearOutOfTurnTimer(record.session.id);
     this.promptsInFlight.add(record.session.id);
     let started: { agent: AcpClient; sessionId: string };
     try {
@@ -3939,6 +3951,7 @@ export class BridgeServer {
     });
     const translator = this.translators.get(record.session.id);
     if (!translator) return;
+    this.clearOutOfTurnTimer(record.session.id);
     this.promptsInFlight.add(record.session.id);
     const acpSessionId = record.acpSessionId ?? record.session.id;
     record.turnBaseline = undefined;
@@ -4854,6 +4867,9 @@ export class BridgeServer {
       return;
     }
     translator.apply(record, update);
+    if (!this.promptsInFlight.has(record.session.id) && record.busy) {
+      this.scheduleOutOfTurnSettle(record, agent);
+    }
   }
 
   /**
@@ -4873,6 +4889,64 @@ export class BridgeServer {
       this.applyAgentUpdate(record, agent, translator, update);
     }
     return session;
+  }
+
+  private clearOutOfTurnTimer(sessionId: string): void {
+    const existing = this.outOfTurnTimers.get(sessionId);
+    if (existing) {
+      clearTimeout(existing);
+      this.outOfTurnTimers.delete(sessionId);
+    }
+  }
+
+  private hasPendingSessionInteraction(sessionId: string): boolean {
+    for (const perm of this.pendingPermissions.values()) {
+      if (perm.sessionId === sessionId) return true;
+    }
+    for (const form of this.pendingForms.values()) {
+      if (form.form.sessionID === sessionId) return true;
+    }
+    return false;
+  }
+
+  private canSettleOutOfTurn(sessionId: string, record: SessionRecord): boolean {
+    if (this.closing || this.promptsInFlight.has(sessionId) || !record.busy) return false;
+    if (this.hasPendingSessionInteraction(sessionId)) return false;
+    if (this.translators.get(sessionId)?.hasOpenToolCalls(record)) return false;
+    return true;
+  }
+
+  private scheduleOutOfTurnSettle(record: SessionRecord, agent: AcpClient): void {
+    const sessionId = record.session.id;
+    this.clearOutOfTurnTimer(sessionId);
+    if (!this.canSettleOutOfTurn(sessionId, record)) return;
+    const delayMs = this.options.outOfTurnIdleMs ?? BridgeServer.OUT_OF_TURN_IDLE_MS;
+    const timer = setTimeout(() => {
+      this.outOfTurnTimers.delete(sessionId);
+      this.settleOutOfTurn(record, agent);
+    }, delayMs);
+    timer.unref?.();
+    this.outOfTurnTimers.set(sessionId, timer);
+  }
+
+  private settleOutOfTurn(record: SessionRecord, agent: AcpClient, opts?: { interrupted?: boolean }): void {
+    const sessionId = record.session.id;
+    if (opts?.interrupted) {
+      if (this.closing || this.promptsInFlight.has(sessionId) || !record.busy) return;
+    } else if (!this.canSettleOutOfTurn(sessionId, record)) {
+      return;
+    }
+    const translator = this.translators.get(sessionId);
+    if (!translator) return;
+    translator.endTurn(record, opts?.interrupted || record.interruptRequested ? { interrupted: true } : {});
+    void this.deliverPending(record, agent);
+  }
+
+  private maybeResumeOutOfTurnSettle(sessionId: string): void {
+    if (this.promptsInFlight.has(sessionId)) return;
+    const record = this.state.get(sessionId);
+    const agent = this.agents.get(sessionId);
+    if (record?.busy && agent) this.scheduleOutOfTurnSettle(record, agent);
   }
 
   /**
@@ -6208,6 +6282,11 @@ export class BridgeServer {
     return outcome.action === 'accept' && decision === 'continue';
   }
 
+  private flushTranslatorText(sessionId: string): void {
+    const record = this.state.get(sessionId);
+    if (record) this.translators.get(sessionId)?.flushOpenTextParts(record);
+  }
+
   private enqueueFormPrompt(form: FormInfo, logLine: string): Promise<ElicitationResponse> {
     return new Promise<ElicitationResponse>((resolve) => {
       this.pendingForms.set(form.id, { form, resolve });
@@ -6241,6 +6320,7 @@ export class BridgeServer {
         `[bridge] form ${form.id}: dropped ${declared - form.fields.length} redundant free-form "other" field(s)`,
       );
     }
+    this.flushTranslatorText(sessionId);
     return this.enqueueFormPrompt(
       form,
       `[bridge] elicitation -> form ${form.id} (${form.fields.length} field(s): ${request.message ?? ''})`,
@@ -6272,6 +6352,7 @@ export class BridgeServer {
       location: this.location,
     });
     this.log(`[bridge] form ${formId} ${outcome.status}`);
+    this.maybeResumeOutOfTurnSettle(pending.form.sessionID);
     return true;
   }
 
@@ -6324,6 +6405,7 @@ export class BridgeServer {
     const opts = (request.options ?? []).map((o) => `${o.kind ?? '?'}:${o.optionId ?? '?'}`).join(', ');
     this.log(`[bridge] permission ${requestId}: action=${info.action} options=[${opts}]`);
 
+    this.flushTranslatorText(sessionId);
     return new Promise<RequestPermissionResponse>((resolve) => {
       this.pendingPermissions.set(requestId, { sessionId, requestId, request, info, resolve });
       this.hub.emit({
@@ -6380,6 +6462,7 @@ export class BridgeServer {
       data: { sessionID: sessionId, requestID: requestId },
       location: this.location,
     });
+    this.maybeResumeOutOfTurnSettle(sessionId);
     return true;
   }
 }

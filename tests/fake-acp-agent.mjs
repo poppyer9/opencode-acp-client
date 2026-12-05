@@ -396,6 +396,8 @@ function update(sessionId, u) {
 // Sessions whose first prompt the stale-prompt scenario rejected; a session/cancel
 // clears them, which is what the bridge's recovery path relies on.
 const staleCleared = new Set()
+const cancelledSessions = new Set()
+const outOfTurnSent = new Set()
 
 function emitRichToolSet(sessionId, spec) {
   const cwd = sessions.get(sessionId)?.cwd ?? process.cwd()
@@ -670,6 +672,35 @@ async function runPrompt(sessionId, prompt) {
   // `FAKE_ACP_ELICIT=url` sends the mode we do NOT advertise, which must come
   // back as a JSON-RPC error rather than a half-served form.
   if (process.env.FAKE_ACP_ELICIT) {
+    if (process.env.FAKE_ACP_PRE_ELICIT_TOOLS === '1') {
+      update(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'pre-elicit-read',
+        title: 'read',
+        kind: 'read',
+        status: 'completed',
+        rawInput: { path: 'README.md' },
+      })
+      update(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'pre-elicit-shell',
+        title: 'bash',
+        kind: 'execute',
+        status: 'completed',
+        rawInput: { command: 'echo ok' },
+      })
+    }
+    if (process.env.FAKE_ACP_PRE_ELICIT_REASONING === '1') {
+      update(sessionId, {
+        sessionUpdate: 'agent_thought_chunk',
+        content: { type: 'text', text: 'Evaluating approach before form.' },
+      })
+    }
+    if (process.env.FAKE_ACP_PRE_ELICIT_TEXT) {
+      for (const chunk of chunksOf(process.env.FAKE_ACP_PRE_ELICIT_TEXT)) {
+        update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: chunk } })
+      }
+    }
     const urlMode = process.env.FAKE_ACP_ELICIT === 'url'
     const answer = await callClient(
       'elicitation/create',
@@ -708,6 +739,11 @@ async function runPrompt(sessionId, prompt) {
   }
 
   if (process.env.FAKE_ACP_PERMISSION) {
+    if (process.env.FAKE_ACP_PRE_PERMISSION_TEXT) {
+      for (const chunk of chunksOf(process.env.FAKE_ACP_PRE_PERMISSION_TEXT)) {
+        update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: chunk } })
+      }
+    }
     const rich = process.env.FAKE_ACP_PERMISSION_RICH === '1'
     const cwd = sessions.get(sessionId)?.cwd ?? process.cwd()
     let toolCallId = 'call-1'
@@ -1900,12 +1936,54 @@ async function onMessage(msg) {
           })
         }, 300)
       }
+      if (process.env.FAKE_ACP_OUT_OF_TURN_TEXT && !outOfTurnSent.has(sessionId)) {
+        outOfTurnSent.add(sessionId)
+        const delayMs = Number(process.env.FAKE_ACP_OUT_OF_TURN_DELAY_MS ?? 60)
+        const toolMs = Number(process.env.FAKE_ACP_OUT_OF_TURN_TOOL_MS ?? 0)
+        const text = process.env.FAKE_ACP_OUT_OF_TURN_TEXT
+        setTimeout(() => {
+          if (cancelledSessions.has(sessionId)) return
+          if (toolMs > 0) {
+            update(sessionId, {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'out-of-turn-tool-1',
+              title: 'timer_probe',
+              kind: 'execute',
+              status: 'in_progress',
+              rawInput: { command: 'echo timer_probe' },
+            })
+            update(sessionId, {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: 'checking...' },
+            })
+            setTimeout(() => {
+              if (cancelledSessions.has(sessionId)) return
+              update(sessionId, {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'out-of-turn-tool-1',
+                status: 'completed',
+                content: [{ type: 'content', content: { type: 'text', text: 'TIMER_PROBE_OK' } }],
+              })
+              update(sessionId, {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text },
+              })
+            }, toolMs)
+          } else {
+            update(sessionId, {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text },
+            })
+          }
+        }, delayMs)
+      }
       return
     }
     case 'session/cancel': {
       const sessionId = msg.params?.sessionId
       activePrompts.delete(sessionId)
       staleCleared.add(sessionId)
+      cancelledSessions.add(sessionId)
       const settle = hangingPrompts.get(sessionId)
       if (settle) {
         hangingPrompts.delete(sessionId)
