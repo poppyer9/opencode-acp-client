@@ -622,6 +622,7 @@ export class BridgeServer {
             adopted.titleFromUser = true;
           }
           adopted.session.time = { ...adopted.session.time, updated: Date.now() };
+          adopted.timeSynthesized = false;
           adopted.session.location = { ...adopted.session.location, directory };
           adopted.session.directory = directory;
           adopted.session.projectID = projectIdFor(directory);
@@ -1773,6 +1774,7 @@ export class BridgeServer {
       };
       record.session.projectID = projectIdFor(directory);
       record.session.time = { ...record.session.time, updated: Date.now() };
+      record.timeSynthesized = false;
       if (!record.session.parentID && record.acpSessionId) {
         // `record.agent`, not the bridge's: a tab created by another agent keeps that agent
         // after a /cd, or the next run would reattach it with the wrong one.
@@ -3493,9 +3495,10 @@ export class BridgeServer {
           if (!visibleId) continue;
           const time = resolveSessionTime(session.updatedAt, this.sessionMap.timesFor(visibleId));
           const record = this.state.createSession(location, title, visibleId, time);
-          if (record.messages.length === 0 && !record.history && time?.updated !== undefined) {
+          if (record.messages.length === 0 && (!record.history || record.timeSynthesized) && time?.updated !== undefined) {
             record.session.time.updated = time.updated;
             record.session.time.created = time.created ?? time.updated;
+            record.timeSynthesized = false;
           }
           record.directory = directory;
           this.bindAgentSessionId(record, session.sessionId);
@@ -4193,6 +4196,7 @@ export class BridgeServer {
         existing.time = { created: existing.time.created, completed: shell.completed };
       }
       record.session.time.updated = Date.now();
+      record.timeSynthesized = false;
       return;
     }
     this.state.addMessage(record, {
@@ -6328,13 +6332,9 @@ export class BridgeServer {
             this.log(
               `[bridge] history: ${replay.length} replayed updates → ${record.history.length} messages, no disk read`,
             );
-            // ★ The loaded record is now the freshest real conversation (it
-            // gained messages; others did not). Bumping `updated` here makes
-            // GET /api/session list it first, which is what the TUI's -c
-            // navigates to — without the bump, -c's list pick could name an
-            // unrelated row and open a blank tab while the real conversation
-            // sat second.
-            this.state.touch(record.session.id);
+            // Preserve the session's historical `time.updated` across `session/load`:
+            // TUI startup prefetch and `/resume` hydrate transcripts via `GET /message`,
+            // so touching `updated` here stamped every loaded conversation as "today".
             // Same reason as the resume branch: `-s` pre-creates the record with the
             // directory basename, and a replayed history does not carry the name.
             const rememberedName = this.sessionMap.titleFor(record.session.id);

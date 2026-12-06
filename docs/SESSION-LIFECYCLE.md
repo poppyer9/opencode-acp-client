@@ -260,19 +260,18 @@ The reversed form sends **every** adopted tab to load the process-level resume s
 
 ## 4. Deciding and ordering "the newest session"
 
-The semantics of `-c` = the TUI asks `GET /api/session?limit=1&order=desc` and takes the first entry.
-The bridge guarantees that entry is a real session:
+CLI `-c` / `--continue` is resolved before `BridgeServer` starts via `newestContinueEntry` over `SessionMap` (ranked by `updatedAt`, which moves only when a prompt is accepted via `used = true`).
+
+For `GET /api/session` (used by `/resume` and session lists), `sessionListQuery` orders purely by `time.updated` descending (while `state.all()` keeps records with live `messages` ahead of empty ones):
 
 ```text
-ordering rule (state.all):
-  1. records with messages ALWAYS rank before empty records   ← the pre-created shell (title=directory name) must never be picked by -c
-  2. within a group, by time.updated descending
-a record that finished loading → state.touch            ← a just-resumed session becomes "newest"
+sessionListQuery ordering:
+  1. sort by time.updated descending (and filter parentID / archived / search per query)
+  2. session/load preserves historical time.updated        ← never call state.touch() on read/prefetch
+  3. discoverAgentSessions repairs synthetic `now` times   ← even if /message loaded history first
 ```
 
-★ The old bug: the pre-created empty record had `updated = now` and sorted first → the TUI's `-c`
-picked it → a blank session titled after the directory opened, while the real session only appeared
-as a tab one second later.
+★ Calling `state.touch()` on `session/load` used to restamp every remembered tab prefetched via `/message` as "today", pushing historical conversations out of `/resume`. Preserving `time.updated` across replay keeps `/resume` dates intact while `SessionMap.updatedAt` still drives `-c`.
 
 ### 4.1 The epilogue's Continue line (three deterministic levels, no guessing; then filtered by "can it be resumed")
 

@@ -2030,6 +2030,123 @@ describe('titled sessions discovered from stable ACP session/list', () => {
     }
   });
 
+  const withTempSessionMap = async (
+    prefix: string,
+    entries: Record<string, unknown>,
+    run: () => Promise<void>,
+  ): Promise<void> => {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    const mapPath = join(dir, 'sessions.json');
+    const previous = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+    writeFileSync(mapPath, JSON.stringify(entries), 'utf8');
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapPath;
+    try {
+      await run();
+    } finally {
+      if (previous === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+      else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = previous;
+      deferredRemovals.push(dir);
+    }
+  };
+
+  const fetchListedTime = async (
+    url: string,
+    sessionId: string,
+  ): Promise<{ created: number; updated: number }> => {
+    const listed = (await (await fetch(`${url}/api/session`)).json()) as {
+      data: Array<{ id: string; time: { created: number; updated: number } }>;
+    };
+    const row = listed.data.find((session) => session.id === sessionId);
+    expect(row).toBeDefined();
+    return row!.time;
+  };
+
+  it('preserves historical updatedAt across GET /api/session/:id/message session/load replay', async () => {
+    const acpUpdatedAt = '2026-01-15T10:00:00Z';
+    const mapCreated = Date.parse('2026-01-09T08:00:00Z');
+    const mapUpdated = Date.parse('2026-01-10T08:00:00Z');
+    const cases = [
+      {
+        name: 'discovered via session/list then hydrated via /message',
+        sessionId: 'ses_old_listed',
+        entries: {
+          ses_old_listed: {
+            acpSessionId: 'listed-agent-session-1',
+            directory: process.cwd(),
+            title: 'Imported old conversation',
+            createdAt: mapCreated,
+            updatedAt: mapUpdated,
+            agent: { command: process.execPath, args: [FAKE_AGENT] },
+          },
+        },
+        extra: {
+          FAKE_ACP_CAPS_LIST_SESSIONS: '1',
+          FAKE_ACP_CAPS_LOAD_SESSION: '1',
+          FAKE_ACP_LIST_UPDATED_AT: acpUpdatedAt,
+        },
+        beforeMessages: async (url: string) => {
+          expect((await fetch(`${url}/api/session`)).status).toBe(200);
+        },
+        expectedCreated: mapCreated,
+        expectedUpdated: Date.parse(acpUpdatedAt),
+      },
+      {
+        name: 'adopted directly via GET /api/session/:id then hydrated via /message',
+        sessionId: 'ses_old_listed',
+        entries: {
+          ses_old_listed: {
+            acpSessionId: 'listed-agent-session-1',
+            directory: process.cwd(),
+            title: 'Imported old conversation',
+            createdAt: mapCreated,
+            updatedAt: mapUpdated,
+            agent: { command: process.execPath, args: [FAKE_AGENT] },
+          },
+        },
+        extra: { FAKE_ACP_CAPS_LOAD_SESSION: '1' },
+        beforeMessages: async (url: string) => {
+          expect((await fetch(`${url}/api/session/ses_old_listed`)).status).toBe(200);
+        },
+        expectedCreated: mapCreated,
+        expectedUpdated: mapUpdated,
+      },
+      {
+        name: 'adopted with updatedAt=0, hydrated via /message first, then repaired by session/list',
+        sessionId: 'ses_undated_adopted',
+        entries: {
+          ses_undated_adopted: {
+            acpSessionId: 'listed-agent-session-1',
+            directory: process.cwd(),
+            title: 'Imported old conversation',
+            updatedAt: 0,
+            agent: { command: process.execPath, args: [FAKE_AGENT] },
+          },
+        },
+        extra: {
+          FAKE_ACP_CAPS_LIST_SESSIONS: '1',
+          FAKE_ACP_CAPS_LOAD_SESSION: '1',
+          FAKE_ACP_LIST_UPDATED_AT: acpUpdatedAt,
+        },
+        beforeMessages: async (url: string) => {
+          expect((await fetch(`${url}/api/session/ses_undated_adopted`)).status).toBe(200);
+        },
+        expectedCreated: Date.parse(acpUpdatedAt),
+        expectedUpdated: Date.parse(acpUpdatedAt),
+      },
+    ];
+
+    for (const c of cases) {
+      await withTempSessionMap('oac-load-time-', c.entries, async () => {
+        const url = await start('rich-turn', c.extra);
+        await c.beforeMessages(url);
+        expect((await fetch(`${url}/api/session/${c.sessionId}/message?limit=20&order=desc`)).status).toBe(200);
+        const time = await fetchListedTime(url, c.sessionId);
+        expect(time.created, c.name).toBe(c.expectedCreated);
+        expect(time.updated, c.name).toBe(c.expectedUpdated);
+      });
+    }
+  });
+
   it('clamps created to updated when ACP updatedAt is earlier than SessionMap createdAt', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'oac-list-clamp-time-'));
     const mapPath = join(dir, 'sessions.json');

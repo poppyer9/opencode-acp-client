@@ -144,6 +144,12 @@ export interface SessionRecord {
    * backend rather than hardcoded so nothing here assumes which one it is.
    */
   backendName?: string;
+  /**
+   * True when `session.time` defaulted to `Date.now()` at creation because neither
+   * `SessionMap` nor `session/list` supplied a timestamp yet. Cleared once a real
+   * timestamp is applied or live session activity updates `time.updated`.
+   */
+  timeSynthesized?: boolean;
 }
 
 export class BridgeState {
@@ -190,6 +196,7 @@ export class BridgeState {
       messages: [],
       parts: new Map(),
       busy: false,
+      ...(time?.updated === undefined ? { timeSynthesized: true } : {}),
     };
     this.sessions.set(id, record);
     return record;
@@ -234,7 +241,10 @@ export class BridgeState {
 
   touch(id: string): void {
     const record = this.sessions.get(id);
-    if (record) record.session.time.updated = Date.now();
+    if (record) {
+      record.session.time.updated = Date.now();
+      record.timeSynthesized = false;
+    }
   }
 
   addMessage(record: SessionRecord, message: Message): void {
@@ -242,7 +252,10 @@ export class BridgeState {
     if (!record.parts.has(message.id)) record.parts.set(message.id, []);
     // A bridge-emitted notice is not conversation content and must not
     // re-stamp a restored session's `time.updated` to now.
-    if (!message.notice) record.session.time.updated = Date.now();
+    if (!message.notice) {
+      record.session.time.updated = Date.now();
+      record.timeSynthesized = false;
+    }
   }
 
   getMessage(record: SessionRecord, messageId: string): Message | undefined {

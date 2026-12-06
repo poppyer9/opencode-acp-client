@@ -230,17 +230,18 @@ const wanted = this.options.resumeSession ?? record.acpSessionId;  // ✗
 
 ## 4. "最新会话"的判定与排序
 
-`-c` 的语义 = TUI 问 `GET /api/session?limit=1&order=desc` 取第一条。桥保证这条是真会话：
+CLI `-c` / `--continue` 在 `BridgeServer` 启动前就通过 `SessionMap` 的 `newestContinueEntry` 选出最新会话（按 `updatedAt` 排序，只有接受真实 prompt 传入 `used = true` 时才推进）。
+
+对于 `GET /api/session`（供 `/resume` 与会话列表使用），`sessionListQuery` 纯粹按 `time.updated` 降序排列（同时 `state.all()` 保持已有实时 `messages` 的记录排在空记录前）：
 
 ```text
-排序规则（state.all）：
-  1. 有消息的记录 恒排在 空记录 之前      ← 预建的空壳（标题=目录名）永远不该被 -c 选中
-  2. 同组内按 time.updated 降序
-加载完成的记录 → state.touch           ← 刚恢复的会话成为"最新"
+sessionListQuery 排序与时间戳规则：
+  1. 按 time.updated 降序排列（并按查询参数过滤 parentID / archived / search）
+  2. session/load 保留历史 time.updated              ← 读取/预取回放时绝不调用 state.touch()
+  3. discoverAgentSessions 修复合成的 `now` 时间戳   ← 即使 /message 先加载了 history 也能补正
 ```
 
-★ 曾经的 bug：预建空记录 `updated = now`，排最前 → TUI 的 `-c` 选中它 →
-打开一个标题为目录名的空白会话，而真会话作为 tab 秒后才出现。
+★ 过去在 `session/load` 尾部调用 `state.touch()`，会把 TUI 启动预取 `/message` 的每个记住 tab 都改写成"今天"，导致 `/resume` 丢失历史日期；保留回放时的 `time.updated` 可保住 `/resume` 日期，而 `-c` 仍由 `SessionMap.updatedAt` 决定。
 
 ### 4.1 epilogue 的 Continue 行（按确定性排三级，不猜；再按「能不能恢复」过滤）
 
