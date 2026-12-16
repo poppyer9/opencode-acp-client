@@ -406,28 +406,18 @@ export class LocalSubagentTap {
     let offset = 0;
     for (let lineIndex = 0; lineIndex < MAX_SYSTEM_HEADER_LINES; lineIndex += 1) {
       const remainingBytes = MAX_SYSTEM_HEADER_BYTES - offset;
-      if (remainingBytes <= 0) {
-        this.ignoredNonSystemDirs.add(uuid);
-        return undefined;
-      }
+      if (remainingBytes <= 0) break;
       const next = await readHeaderLine(filePath, offset, remainingBytes);
       if (next.status === 'incomplete') return undefined; // Wait until the line finishes writing.
-      if (next.status === 'non_system') {
-        this.ignoredNonSystemDirs.add(uuid);
-        return undefined;
-      }
+      if (next.status === 'non_system') break;
 
       let header: TranscriptLine;
       try {
         header = JSON.parse(next.line) as TranscriptLine;
       } catch {
-        this.ignoredNonSystemDirs.add(uuid);
-        return undefined;
+        break;
       }
-      if (header.type !== 'SYSTEM_MESSAGE') {
-        this.ignoredNonSystemDirs.add(uuid);
-        return undefined;
-      }
+      if (header.type !== 'SYSTEM_MESSAGE') break;
       const parsed = parseSystemMessage(header.content);
       if (parsed.sender) {
         return {

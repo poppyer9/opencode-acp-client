@@ -637,5 +637,35 @@ describe('historyFromReplay tool normalization and diff parity', () => {
       },
     });
     expect(withCap[1]!.tools![3]).toMatchObject({ callId: 'c-swarm-status', name: 'swarm' });
+
+    // Late action: 'add' arriving on tool_call_update still promotes swarm -> task in replay.
+    const lateAdd = historyFromReplay(
+      [
+        u('user_message_chunk', { content: { type: 'text', text: 'late swarm add' } }),
+        u('tool_call', {
+          toolCallId: 'c-swarm-late',
+          name: 'swarm',
+          kind: 'other',
+          status: 'in_progress',
+          rawInput: { name: 't02-late' },
+        }),
+        u('tool_call_update', {
+          toolCallId: 'c-swarm-late',
+          status: 'completed',
+          rawInput: { action: 'add', brief: 'run late' },
+        }),
+      ],
+      { childSessionUpdates: true },
+    );
+    expect(lateAdd[1]!.tools![0]).toMatchObject({
+      callId: 'c-swarm-late',
+      name: 'task',
+      input: {
+        action: 'add',
+        name: 't02-late',
+        brief: 'run late',
+        description: 't02-late',
+      },
+    });
   });
 });

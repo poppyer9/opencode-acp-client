@@ -2681,6 +2681,63 @@ describe('BridgeState normalization and metadata.files synthesis', () => {
         'ses_vis_4',
       ),
     ).toBe('t04-d');
+
+    // Ambiguous identical brief across two open swarm cards waits for exact UUID instead of guessing.
+    const matchedLate: Array<{ childId: string; title: string }> = [];
+    const t2 = new AcpTranslator(
+      state,
+      sink,
+      LOCATION,
+      () => {},
+      'acp',
+      undefined,
+      undefined,
+      (_rec, childSessionId, cardTitle) => matchedLate.push({ childId: childSessionId, title: cardTitle }),
+    );
+    t2.setChildSessionUpdates(true);
+    const rec2 = state.createSession(LOCATION);
+    const msg2 = t2.beginTurn(rec2);
+    t2.apply(rec2, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'dup-1',
+      name: 'swarm',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { action: 'add', name: 'worker-alpha', brief: 'Identical brief' },
+    });
+    t2.apply(rec2, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'dup-2',
+      name: 'swarm',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { action: 'add', name: 'worker-beta', brief: 'Identical brief' },
+    });
+    const earlyAmbiguous = t2.applyChildUpdate(
+      rec2,
+      {
+        childSessionId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+        type: 'status',
+        status: 'running',
+        prompt: 'Identical brief',
+      },
+      'ses_dup_beta',
+    );
+    expect(earlyAmbiguous).toBeUndefined();
+    expect(matchedLate).toEqual([]);
+
+    t2.apply(rec2, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'dup-2',
+      status: 'completed',
+      rawOutput: { conversation_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' },
+    });
+    expect(matchedLate).toEqual([{ childId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', title: 'worker-beta' }]);
+    const dup2Part = state.partsOf(rec2, msg2).find((p): p is ToolPart => p.type === 'tool' && p.callID === 'dup-2');
+    expect(dup2Part?.state.metadata).toMatchObject({
+      sessionID: 'ses_dup_beta',
+      subagent: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    });
   });
 
   it('an empty agent chunk creates no assistant row (measured: three meta lines under a reply)', () => {
