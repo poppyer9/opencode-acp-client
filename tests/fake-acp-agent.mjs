@@ -906,6 +906,146 @@ async function runPrompt(sessionId, prompt) {
   if (process.env.FAKE_ACP_GATE && process.env.FAKE_ACP_TOOL === '1') await gate('before-tool')
   if (process.env.FAKE_ACP_LOCAL_TAP_DIR) {
     const tapDir = process.env.FAKE_ACP_LOCAL_TAP_DIR
+    if (process.env.FAKE_ACP_LOCAL_TAP_SWARM === '1') {
+      const swarmChild1 = '941d23b9-d23d-4e6d-b109-56dbe7130ce6'
+      const swarmChild2 = '841d23b9-d23d-4e6d-b109-56dbe7130ce7'
+
+      // Management call: swarm(action: "title") must stay generic 'swarm'.
+      update(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-swarm-title',
+        name: 'swarm',
+        title: 'swarm',
+        kind: 'other',
+        status: 'in_progress',
+        rawInput: { action: 'title', title: 'Parallel Audit' },
+      })
+      update(sessionId, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call-swarm-title',
+        status: 'completed',
+        content: [{ type: 'text', text: '{"status":"ok"}' }],
+      })
+
+      // Two parallel swarm(action: "add") workers with identical brief; only conversation_id disambiguates them.
+      update(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-swarm-1',
+        name: 'swarm',
+        title: 'swarm',
+        kind: 'other',
+        status: 'in_progress',
+        rawInput: { action: 'add', name: 't01-scanner', brief: 'Shared swarm brief', model: 'flash', workspace: 'inherit' },
+      })
+      update(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-swarm-2',
+        name: 'swarm',
+        title: 'swarm',
+        kind: 'other',
+        status: 'in_progress',
+        rawInput: { action: 'add', name: 't02-tester', brief: 'Shared swarm brief', model: 'flash', workspace: 'inherit' },
+      })
+      update(sessionId, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call-swarm-1',
+        status: 'completed',
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              status: 'added',
+              name: 't01-scanner',
+              model: 'flash',
+              conversation_id: swarmChild1,
+            }),
+          },
+        ],
+      })
+      update(sessionId, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call-swarm-2',
+        status: 'completed',
+        rawOutput: {
+          status: 'added',
+          name: 't02-tester',
+          model: 'flash',
+          conversation_id: swarmChild2,
+        },
+      })
+
+      // Management call: swarm(action: "status") must stay generic 'swarm'.
+      update(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-swarm-status',
+        name: 'swarm',
+        title: 'swarm',
+        kind: 'other',
+        status: 'in_progress',
+        rawInput: { action: 'status' },
+      })
+      update(sessionId, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call-swarm-status',
+        status: 'completed',
+        content: [{ type: 'text', text: '{"members":2}' }],
+      })
+
+      const writeSwarmWorker = (uuid, workerName, doneText, delayLine2Ms) => {
+        const logsDir = join(tapDir, 'brain', uuid, '.system_generated', 'logs')
+        mkdirSync(logsDir, { recursive: true })
+        const filePath = join(logsDir, 'transcript.jsonl')
+        const line1 = JSON.stringify({
+          step_index: 0,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `The following is a <SYSTEM_MESSAGE>\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T07:00:00Z sender=system priority=MESSAGE_PRIORITY_HIGH content=[swarm] new board message #1\n</SYSTEM_MESSAGE>`,
+        })
+        const rest = [
+          JSON.stringify({
+            step_index: 1,
+            source: 'SYSTEM',
+            type: 'SYSTEM_MESSAGE',
+            status: 'DONE',
+            content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T07:00:01Z sender=${sessionId} priority=MESSAGE_PRIORITY_HIGH content=You have just started. Your assignment (recorded on the board as #1 for @${workerName}):\n\nShared swarm brief\n</SYSTEM_MESSAGE>`,
+          }),
+          JSON.stringify({
+            step_index: 2,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            tool_calls: [{ name: 'read_file', args: { Path: '"README.md"' } }],
+          }),
+          JSON.stringify({
+            step_index: 3,
+            source: 'MODEL',
+            type: 'GENERIC',
+            status: 'DONE',
+            content: 'READ_OK',
+          }),
+          JSON.stringify({
+            step_index: 4,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            content: doneText,
+          }),
+        ]
+        if (delayLine2Ms > 0) {
+          writeChildPid(filePath, line1 + '\n')
+          setTimeout(() => {
+            appendFileSync(filePath, rest.join('\n') + '\n')
+          }, delayLine2Ms)
+        } else {
+          writeChildPid(filePath, [line1, ...rest].join('\n') + '\n')
+        }
+      }
+
+      // Write worker 2 immediately and worker 1 with delayed line 2 to verify both orderings end-to-end.
+      writeSwarmWorker(swarmChild2, 't02-tester', 'SWARM_WORKER_2_DONE', 0)
+      writeSwarmWorker(swarmChild1, 't01-scanner', 'SWARM_WORKER_1_DONE', 60)
+    } else {
     const childUuid = 'aaaaaaaa-1111-4222-8333-444444444444'
     const childRunningUuid = 'bbbbbbbb-1111-4222-8333-444444444444'
     update(sessionId, {
@@ -1004,6 +1144,7 @@ async function runPrompt(sessionId, prompt) {
         rawOutput: {},
       })
       writeTranscript(childRunningUuid, 'Long background check', true)
+    }
     }
   }
   if (process.env.FAKE_ACP_SUBAGENT && !sessionId.startsWith('child-')) {

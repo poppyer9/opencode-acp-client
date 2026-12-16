@@ -145,6 +145,8 @@ export class AcpTranslator {
   private readonly children = new Map<string, Map<string, ChildProgress>>();
   /** The `task` card each child belongs to, and the description the agent gave it. */
   private readonly childCards = new Map<string, { callId: string; original: string }>();
+  /** Exact child session UUID (`conversation_id` / `childSessionId` / `sessionId`) observed on a `task` card, keyed by `${sessionId}/${callId}`. */
+  private readonly toolChildIds = new Map<string, string>();
   /** Bridge-visible `ses_...` target id per `${rootId}:${childAcpId}` when child sessions exist. */
   private readonly visibleChildIds = new Map<string, string>();
   /**
@@ -360,20 +362,32 @@ export class AcpTranslator {
     }
 
     const targetPrompt = (typeof event?.prompt === 'string' && event.prompt.trim()) || progress.prompt;
+    const targetChildId = progress.childSessionId.toLowerCase();
     const open: Array<{ callId: string; original: string; prompt?: string }> = [];
+    let exactMatch: { callId: string; original: string } | undefined;
     let promptMatch: { callId: string; original: string } | undefined;
     let titleMatch: { callId: string; original: string } | undefined;
 
     for (const [callId, name] of this.toolNames) {
       if (name !== 'task') continue;
-      if (!this.toolParts.has(this.toolPartKey(rootId, callId))) continue;
+      const toolKey = this.toolPartKey(rootId, callId);
+      if (!this.toolParts.has(toolKey)) continue;
       if (claimed.has(callId)) continue;
       const input = this.toolInputs.get(callId);
       const recordInput = input && typeof input === 'object' && !Array.isArray(input) ? (input as Record<string, unknown>) : undefined;
-      const rawDesc = recordInput ? valueByKeyName(recordInput, ['description', 'role', 'title']) : undefined;
+      const rawDesc = recordInput ? valueByKeyName(recordInput, SUBAGENT_DESCRIPTION_KEYS) : undefined;
       const original = typeof rawDesc === 'string' ? rawDesc : '';
-      const rawPrompt = recordInput ? valueByKeyName(recordInput, ['prompt']) : undefined;
+      const rawPrompt = recordInput ? valueByKeyName(recordInput, SUBAGENT_PROMPT_KEYS) : undefined;
       const cardPrompt = typeof rawPrompt === 'string' ? rawPrompt.trim() : undefined;
+
+      const cardChildId = this.toolChildIds.get(toolKey);
+      if (cardChildId) {
+        if (cardChildId.toLowerCase() === targetChildId) {
+          exactMatch = { callId, original };
+          break;
+        }
+        continue;
+      }
 
       if (!promptMatch && targetPrompt && cardPrompt) {
         const a = cardPrompt.toLowerCase();
@@ -396,7 +410,7 @@ export class AcpTranslator {
       open.length === 1 && !(targetPrompt && open[0]!.prompt)
         ? { callId: open[0]!.callId, original: open[0]!.original }
         : undefined;
-    const chosen = promptMatch ?? titleMatch ?? fallbackSingle;
+    const chosen = exactMatch ?? promptMatch ?? titleMatch ?? fallbackSingle;
     if (chosen) {
       this.childCards.set(key, chosen);
       return chosen;
@@ -1326,17 +1340,19 @@ export class AcpTranslator {
     // ★ `merged`, NOT `normalized`: `withClientInputKey` adds client-expected keys, so inferring
     // from it would read our own synthesised field as if the agent had sent it.
     const resolvedName =
-      knownName ??
-      (isCodexSubagent
+      knownName === 'swarm' && this.childSessionUpdates && isSwarmAddToolCall('swarm', merged)
         ? 'task'
-        : resolveSubagentOrInferToolName(
-            reportedName,
-            update['kind'],
-            merged,
-            update['content'],
-            update,
-            this.childSessionUpdates,
-          ));
+        : knownName ??
+          (isCodexSubagent
+            ? 'task'
+            : resolveSubagentOrInferToolName(
+                reportedName,
+                update['kind'],
+                merged,
+                update['content'],
+                update,
+                this.childSessionUpdates,
+              ));
     const presentation = resolveToolPresentation({
       name: resolvedName,
       rawInput: merged,
@@ -1368,9 +1384,13 @@ export class AcpTranslator {
       normalized = this.decorateChildCardInput(baseDesc, childProgress, normalized);
     }
     if (knownName === undefined || knownName !== name) this.toolNames.set(callId, name);
+    const hintChildUuid = name === 'task' ? extractChildSessionId(update) : undefined;
+    if (hintChildUuid) {
+      this.toolChildIds.set(toolKey, hintChildUuid);
+    }
     if (!record.session.parentID) {
       if (name === 'task') {
-        this.onSubagentToolCall?.(record);
+        this.onSubagentToolCall?.(record, hintChildUuid);
       } else if (
         (typeof reportedName === 'string' && reportedName.toLowerCase() === 'send_message') ||
         name === 'send_message'
@@ -1379,7 +1399,7 @@ export class AcpTranslator {
           merged && typeof merged === 'object' && !Array.isArray(merged)
             ? (merged as Record<string, unknown>)
             : undefined;
-        const recipient = recordInput ? valueByKeyName(recordInput, ['recipient', 'conversationId']) : undefined;
+        const recipient = recordInput ? valueByKeyName(recordInput, ['recipient', 'conversationid']) : undefined;
         this.onSubagentToolCall?.(record, typeof recipient === 'string' ? recipient.trim() : undefined);
       }
     }
@@ -1783,8 +1803,18 @@ export const URL_KEYS = ['url', 'uri'] as const;
 const WORKDIR_KEYS = ['workdir', 'working_directory', 'workingdirectory', 'cwd'] as const;
 const WORKDIR_KEY_SET = new Set<string>(WORKDIR_KEYS);
 /** `<Subagent>` reads `input.description` and `input.agent` (`TypeName` / `subagent_type`). */
-const SUBAGENT_DESCRIPTION_KEYS = ['description', 'role', 'title'] as const;
+const SUBAGENT_DESCRIPTION_KEYS = ['description', 'role', 'title', 'name'] as const;
+const SUBAGENT_PROMPT_KEYS = ['prompt', 'brief'] as const;
 const SUBAGENT_AGENT_KEYS = ['agent', 'subagent_type', 'subagenttype', 'typename'] as const;
+const CHILD_SESSION_ID_KEYS = [
+  'conversation_id',
+  'conversationid',
+  'childsessionid',
+  'child_session_id',
+  'sessionid',
+  'session_id',
+  'subagent',
+] as const;
 
 function addClientStringKey(
   record: Record<string, unknown>,
@@ -2266,6 +2296,73 @@ const VERB_SUBAGENT_NAME = /^(?:(?:invoke|spawn|run|launch|start|delegate)_?)?(?
 /** `codex-acp` verb-prefixes its subagent activity instead of naming the tool. */
 const SUBAGENT_VERB_TITLE = /^(start|interact with|interrupt|complete) subagent\b/i;
 
+function childIdFromObject(obj: unknown): string | undefined {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return undefined;
+  const record = obj as Record<string, unknown>;
+  const direct = valueByKeyName(record, CHILD_SESSION_ID_KEYS);
+  if (typeof direct === 'string' && direct.trim().length > 0) return direct.trim();
+  const nestedMeta = record['metadata'];
+  if (nestedMeta && typeof nestedMeta === 'object' && !Array.isArray(nestedMeta)) {
+    const nested = valueByKeyName(nestedMeta as Record<string, unknown>, CHILD_SESSION_ID_KEYS);
+    if (typeof nested === 'string' && nested.trim().length > 0) return nested.trim();
+  }
+  return undefined;
+}
+
+function childIdFromJsonText(text: string): string | undefined {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('{')) return undefined;
+  try {
+    return childIdFromObject(JSON.parse(trimmed));
+  } catch {
+    return undefined;
+  }
+}
+
+function extractChildSessionId(update: SessionUpdate): string | undefined {
+  const raw = update['rawOutput'];
+  if (typeof raw === 'string') {
+    const parsed = childIdFromJsonText(raw);
+    if (parsed) return parsed;
+  } else {
+    const fromRaw = childIdFromObject(raw);
+    if (fromRaw) return fromRaw;
+  }
+
+  const fromMeta = childIdFromObject(update['metadata']) ?? childIdFromObject(update['_meta']);
+  if (fromMeta) return fromMeta;
+
+  const content = update['content'];
+  if (typeof content === 'string') return childIdFromJsonText(content);
+  if (Array.isArray(content)) {
+    const texts: string[] = [];
+    for (const block of content) {
+      if (!block || typeof block !== 'object') continue;
+      const b = block as { text?: unknown; content?: { text?: unknown } };
+      const text = typeof b.text === 'string' ? b.text : typeof b.content?.text === 'string' ? b.content.text : undefined;
+      if (!text) continue;
+      const fromBlock = childIdFromJsonText(text);
+      if (fromBlock) return fromBlock;
+      texts.push(text);
+    }
+    if (texts.length > 1) return childIdFromJsonText(texts.join(''));
+    return undefined;
+  }
+  if (content && typeof content === 'object') {
+    const b = content as { text?: unknown; content?: { text?: unknown } };
+    const text = typeof b.text === 'string' ? b.text : typeof b.content?.text === 'string' ? b.content.text : undefined;
+    if (text) return childIdFromJsonText(text);
+  }
+  return undefined;
+}
+
+function isSwarmAddToolCall(reported: string, input: unknown): boolean {
+  if (reported.trim().toLowerCase() !== 'swarm') return false;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
+  const action = valueByKeyName(input as Record<string, unknown>, ['action']);
+  return typeof action === 'string' && action.trim().toLowerCase() === 'add';
+}
+
 function hasSessionIdField(obj: unknown): boolean {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
   const val = valueByKeyName(obj as Record<string, unknown>, ['sessionid', 'childsessionid', 'subagent']);
@@ -2302,6 +2399,9 @@ export function resolveSubagentOrInferToolName(
   update?: SessionUpdate,
   childSessionUpdates?: boolean,
 ): string {
+  if (childSessionUpdates && isSwarmAddToolCall(reportedName, input)) {
+    return 'task';
+  }
   const allowVerbPrefixed = Boolean(childSessionUpdates) || hasChildSessionReference(update, input);
   return isSubagentToolName(reportedName, { allowVerbPrefixed })
     ? 'task'

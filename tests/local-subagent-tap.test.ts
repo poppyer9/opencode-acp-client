@@ -559,6 +559,119 @@ describe('LocalSubagentTap', () => {
     tap.registerParent(parentUuid, staleChildUuid);
     await waitFor(() => events.some((e) => e.childSessionId === staleChildUuid && e.status === 'running'));
   });
+
+  it('scans bounded leading SYSTEM_MESSAGE lines for swarm workers without blacklisting EOF after sender=system', async () => {
+    const appDataDir = makeTempDir();
+    const parentUuid = '6961abad-30e0-4a1f-b31d-e64899504b81';
+    const swarmChildUuid = '941d23b9-d23d-4e6d-b109-56dbe7130ce6';
+    const nonSystemAfterLine1Uuid = '55555555-5555-4555-8555-555555555555';
+    const tooManySystemLinesUuid = '66666666-6666-4666-8666-666666666666';
+
+    const emitted: Array<{ rootAcpSessionId: string; event: ChildSessionEvent }> = [];
+    const tap = new LocalSubagentTap({
+      appDataDir,
+      pollIntervalMs: 25,
+      onChildEvent: (rootAcpSessionId, event) => emitted.push({ rootAcpSessionId, event }),
+    });
+    taps.push(tap);
+    tap.registerParent(parentUuid);
+
+    // Line 1 has sender=system (swarm board notification) and line 2 is non-SYSTEM_MESSAGE -> blacklisted.
+    writeFileSync(
+      transcriptPath(appDataDir, nonSystemAfterLine1Uuid),
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T07:00:00Z sender=system priority=MESSAGE_PRIORITY_HIGH content=[swarm] new board message #1\n</SYSTEM_MESSAGE>',
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'Not a child assignment',
+        }),
+      ].join('\n') + '\n',
+    );
+
+    // More than 5 consecutive SYSTEM_MESSAGE lines without a UUID sender -> blacklisted.
+    writeFileSync(
+      transcriptPath(appDataDir, tooManySystemLinesUuid),
+      Array.from({ length: 6 }, (_, i) =>
+        JSON.stringify({
+          step_index: i,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T07:00:00Z sender=system priority=MESSAGE_PRIORITY_HIGH content=[swarm] msg #${i}\n</SYSTEM_MESSAGE>`,
+        }),
+      ).join('\n') + '\n',
+    );
+
+    // Swarm worker initially only has line 1 (sender=system) at EOF: must wait, NOT blacklist.
+    const swarmFile = transcriptPath(appDataDir, swarmChildUuid);
+    const line1 = JSON.stringify({
+      step_index: 0,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      content:
+        'The following is a <SYSTEM_MESSAGE>\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T07:00:00Z sender=system priority=MESSAGE_PRIORITY_HIGH content=[swarm] new board message #1\n</SYSTEM_MESSAGE>',
+    });
+    writeFileSync(swarmFile, line1 + '\n');
+
+    const internals = tap as unknown as { ignoredNonSystemDirs: Set<string> };
+    await waitFor(
+      () =>
+        internals.ignoredNonSystemDirs.has(nonSystemAfterLine1Uuid) &&
+        internals.ignoredNonSystemDirs.has(tooManySystemLinesUuid),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(internals.ignoredNonSystemDirs.has(swarmChildUuid)).toBe(false);
+    expect(emitted.some((e) => e.event.childSessionId === swarmChildUuid)).toBe(false);
+
+    // Now line 2 (sender=<parentUuid>) and line 3 (PLANNER_RESPONSE) arrive.
+    const line2 = JSON.stringify({
+      step_index: 1,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T07:00:01Z sender=${parentUuid} priority=MESSAGE_PRIORITY_HIGH content=You have just started. Your assignment (recorded on the board as #1 for @t01-scanner):\n\nScan src/ directory\n</SYSTEM_MESSAGE>`,
+    });
+    const line3 = JSON.stringify({
+      step_index: 2,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      content: 'Swarm worker finished scanning.',
+    });
+    appendFileSync(swarmFile, line2 + '\n' + line3 + '\n');
+
+    await waitFor(() =>
+      emitted.some((e) => e.event.childSessionId === swarmChildUuid && e.event.type === 'status' && e.event.status === 'completed'),
+    );
+
+    const swarmEvents = emitted.filter((e) => e.event.childSessionId === swarmChildUuid).map((e) => e.event);
+    expect(swarmEvents[0]).toMatchObject({
+      rootSessionId: parentUuid,
+      childSessionId: swarmChildUuid,
+      parentSessionId: parentUuid,
+      depth: 1,
+      type: 'status',
+      status: 'running',
+      prompt: 'You have just started. Your assignment (recorded on the board as #1 for @t01-scanner):\n\nScan src/ directory',
+    });
+    expect(
+      swarmEvents.some(
+        (e) =>
+          e.update?.sessionUpdate === 'agent_message_chunk' &&
+          (e.update?.['content'] as { text?: string })?.text === 'Swarm worker finished scanning.',
+      ),
+    ).toBe(true);
+  });
 });
 
 describe('BridgeServer + LocalSubagentTap integration', () => {
@@ -808,6 +921,106 @@ describe('BridgeServer + LocalSubagentTap integration', () => {
       const delRes = await fetch(`${url}/api/session/${parentId}`, { method: 'DELETE' });
       expect(delRes.status).toBe(204);
       expect(internals.localTap?.ownedParents.size).toBe(0);
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('promotes parallel swarm(action: "add") workers to Subagent cards bound by exact conversation_id, keeps management swarm calls generic, and projects into SubagentsTab', async () => {
+    const appDataDir = makeTempDir();
+    const server = new BridgeServer({
+      command: process.execPath,
+      args: [FAKE_AGENT, '--app-data-dir', appDataDir],
+      directory: process.cwd(),
+      port: 0,
+      localSubagentTap: true,
+      localSubagentTapPollMs: 25,
+      env: {
+        FAKE_ACP_LOCAL_TAP_DIR: appDataDir,
+        FAKE_ACP_LOCAL_TAP_SWARM: '1',
+        FAKE_ACP_REPLY: 'SWARM_COORDINATOR_DONE',
+      },
+      onLog: () => {},
+    });
+    servers.push(server);
+    const { host, port } = await server.listen();
+    const url = `http://${host}:${port}`;
+
+    const stream = openSse(url);
+    await stream.ready;
+    try {
+      const createRes = await fetch(`${url}/api/session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const parentId = ((await createRes.json()) as { data: { id: string } }).data.id;
+
+      await fetch(`${url}/api/session/${parentId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ parts: [{ type: 'text', text: '/swarm audit repo' }] }),
+      });
+
+      const swarmChild1 = '941d23b9-d23d-4e6d-b109-56dbe7130ce6';
+      const swarmChild2 = '841d23b9-d23d-4e6d-b109-56dbe7130ce7';
+
+      let children: Array<{ id: string; title: string; acpSessionId?: string }> = [];
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const listRes = await fetch(`${url}/api/session?parentID=${parentId}`);
+        children = ((await listRes.json()) as { data: Array<{ id: string; title: string; acpSessionId?: string }> }).data;
+        if (children.length === 2 && children.every((c) => c.title !== 'Subagent')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(children).toHaveLength(2);
+      const child1 = children.find((c) => c.acpSessionId === swarmChild1);
+      const child2 = children.find((c) => c.acpSessionId === swarmChild2);
+      expect(child1).toMatchObject({ title: 't01-scanner', acpSessionId: swarmChild1 });
+      expect(child2).toMatchObject({ title: 't02-tester', acpSessionId: swarmChild2 });
+
+      // Wait until both child transcripts have finished emitting their final message.
+      await stream.until(
+        (evts) =>
+          evts.filter(
+            (e) =>
+              e.type === 'session.execution.succeeded' &&
+              ((e.data as { sessionID?: string }).sessionID === child1!.id ||
+                (e.data as { sessionID?: string }).sessionID === child2!.id),
+          ).length >= 2,
+      );
+
+      const parentMsgsRes = await fetch(`${url}/api/session/${parentId}/message`);
+      const parentMsgs = ((await parentMsgsRes.json()) as { data: Array<{ content: Array<Record<string, unknown>> }> }).data;
+      const allTools = parentMsgs.flatMap((m) => m.content ?? []).filter((p) => p.type === 'tool');
+
+      // Only swarm(action: "add") promoted to 'task'; title/status stay generic 'swarm'.
+      const taskParts = allTools.filter((p) => p.name === 'task');
+      const genericSwarmParts = allTools.filter((p) => p.name === 'swarm');
+      expect(taskParts).toHaveLength(2);
+      expect(genericSwarmParts).toHaveLength(2);
+
+      const card1 = taskParts.find((p) => ((p.state as Record<string, unknown>)?.input as Record<string, unknown>)?.name === 't01-scanner');
+      const card2 = taskParts.find((p) => ((p.state as Record<string, unknown>)?.input as Record<string, unknown>)?.name === 't02-tester');
+      expect(((card1?.state as Record<string, unknown>)?.metadata as Record<string, unknown>)).toMatchObject({
+        sessionID: child1!.id,
+        subagent: swarmChild1,
+        status: 'completed',
+      });
+      expect(((card2?.state as Record<string, unknown>)?.metadata as Record<string, unknown>)).toMatchObject({
+        sessionID: child2!.id,
+        subagent: swarmChild2,
+        status: 'completed',
+      });
+
+      const child1Msgs = ((await (await fetch(`${url}/api/session/${child1!.id}/message`)).json()) as {
+        data: Array<{ content: Array<Record<string, unknown>> }>;
+      }).data;
+      const child2Msgs = ((await (await fetch(`${url}/api/session/${child2!.id}/message`)).json()) as {
+        data: Array<{ content: Array<Record<string, unknown>> }>;
+      }).data;
+      expect(child1Msgs.flatMap((m) => m.content ?? []).some((p) => p.type === 'text' && String(p.text).includes('SWARM_WORKER_1_DONE'))).toBe(true);
+      expect(child2Msgs.flatMap((m) => m.content ?? []).some((p) => p.type === 'text' && String(p.text).includes('SWARM_WORKER_2_DONE'))).toBe(true);
     } finally {
       stream.close();
     }
