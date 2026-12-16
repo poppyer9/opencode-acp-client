@@ -24,6 +24,7 @@ const DEFAULT_POLL_INTERVAL_MS = 200;
 const READ_CHUNK_BYTES = 64 * 1024;
 const SYSTEM_HEADER_PEEK_BYTES = 64 * 1024;
 const MAX_SYSTEM_HEADER_BYTES = 2 * 1024 * 1024;
+const MAX_SYSTEM_HEADER_LINES = 5;
 const DEFAULT_MTIME_SLACK_MS = 5_000;
 const DISCOVERY_CONCURRENCY = 16;
 const UUID_DIR_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -169,18 +170,18 @@ async function readFileChunks(
   }
 }
 
-type FirstLineResult =
+type HeaderLineResult =
   | { status: 'ok'; line: string; nextOffset: number }
   | { status: 'incomplete' }
   | { status: 'non_system' };
 
 /**
- * Read only the first `\n`-terminated line from byte 0.
+ * Read one `\n`-terminated line starting at `offset`, within `maxBytes`.
  * Aborts after the first `SYSTEM_HEADER_PEEK_BYTES` (64 KB) if the prefix does not look like
  * a `SYSTEM_MESSAGE` header, while allowing legitimate large `SYSTEM_MESSAGE` prompts up to
  * `MAX_SYSTEM_HEADER_BYTES` (2 MB).
  */
-async function readFirstLine(filePath: string): Promise<FirstLineResult> {
+async function readHeaderLine(filePath: string, offset: number, maxBytes: number): Promise<HeaderLineResult> {
   const chunks: Buffer[] = [];
   let total = 0;
   let nlOffset: number | undefined;
@@ -188,12 +189,12 @@ async function readFirstLine(filePath: string): Promise<FirstLineResult> {
   let rejectedNonSystem = false;
   await readFileChunks(
     filePath,
-    0,
+    offset,
     (chunk) => {
       const nl = chunk.indexOf(0x0a);
       if (nl >= 0) {
         chunks.push(chunk.subarray(0, nl));
-        nlOffset = total + nl + 1;
+        nlOffset = offset + total + nl + 1;
         return false;
       }
       chunks.push(Buffer.from(chunk));
@@ -208,11 +209,11 @@ async function readFirstLine(filePath: string): Promise<FirstLineResult> {
       }
       return true;
     },
-    MAX_SYSTEM_HEADER_BYTES,
+    maxBytes,
   );
   if (rejectedNonSystem) return { status: 'non_system' };
   if (nlOffset === undefined) {
-    return total >= MAX_SYSTEM_HEADER_BYTES ? { status: 'non_system' } : { status: 'incomplete' };
+    return total >= maxBytes ? { status: 'non_system' } : { status: 'incomplete' };
   }
   return {
     status: 'ok',
@@ -402,36 +403,46 @@ export class LocalSubagentTap {
       return undefined;
     }
 
-    const first = await readFirstLine(filePath);
-    if (first.status === 'incomplete') return undefined; // Wait until line 1 finishes writing.
-    if (first.status === 'non_system') {
-      this.ignoredNonSystemDirs.add(uuid);
-      return undefined;
+    let offset = 0;
+    for (let lineIndex = 0; lineIndex < MAX_SYSTEM_HEADER_LINES; lineIndex += 1) {
+      const remainingBytes = MAX_SYSTEM_HEADER_BYTES - offset;
+      if (remainingBytes <= 0) {
+        this.ignoredNonSystemDirs.add(uuid);
+        return undefined;
+      }
+      const next = await readHeaderLine(filePath, offset, remainingBytes);
+      if (next.status === 'incomplete') return undefined; // Wait until the line finishes writing.
+      if (next.status === 'non_system') {
+        this.ignoredNonSystemDirs.add(uuid);
+        return undefined;
+      }
+
+      let header: TranscriptLine;
+      try {
+        header = JSON.parse(next.line) as TranscriptLine;
+      } catch {
+        this.ignoredNonSystemDirs.add(uuid);
+        return undefined;
+      }
+      if (header.type !== 'SYSTEM_MESSAGE') {
+        this.ignoredNonSystemDirs.add(uuid);
+        return undefined;
+      }
+      const parsed = parseSystemMessage(header.content);
+      if (parsed.sender) {
+        return {
+          uuid,
+          filePath,
+          senderUuid: parsed.sender,
+          ...(parsed.prompt ? { prompt: parsed.prompt } : {}),
+          afterHeaderOffset: next.nextOffset,
+        };
+      }
+      offset = next.nextOffset;
     }
 
-    let header: TranscriptLine;
-    try {
-      header = JSON.parse(first.line) as TranscriptLine;
-    } catch {
-      this.ignoredNonSystemDirs.add(uuid);
-      return undefined;
-    }
-    if (header.type !== 'SYSTEM_MESSAGE') {
-      this.ignoredNonSystemDirs.add(uuid);
-      return undefined;
-    }
-    const parsed = parseSystemMessage(header.content);
-    if (!parsed.sender) {
-      this.ignoredNonSystemDirs.add(uuid);
-      return undefined;
-    }
-    return {
-      uuid,
-      filePath,
-      senderUuid: parsed.sender,
-      ...(parsed.prompt ? { prompt: parsed.prompt } : {}),
-      afterHeaderOffset: first.nextOffset,
-    };
+    this.ignoredNonSystemDirs.add(uuid);
+    return undefined;
   }
 
   private async discoverNewChildren(): Promise<void> {
