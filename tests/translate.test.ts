@@ -2454,6 +2454,235 @@ describe('BridgeState normalization and metadata.files synthesis', () => {
     });
   });
 
+  it('promotes swarm(action: "add") to task only when childSessionUpdates is enabled, keeps other swarm actions generic, and uses name as description fallback', () => {
+    const toolNameFor = (
+      update: Record<string, unknown>,
+      opts?: { childSessionUpdates?: boolean },
+    ): { name?: string; input?: unknown } => {
+      const { translator, record, events } = harness();
+      if (opts?.childSessionUpdates !== undefined) {
+        translator.setChildSessionUpdates(opts.childSessionUpdates);
+      }
+      translator.beginTurn(record);
+      translator.apply(record, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'c-swarm',
+        status: 'in_progress',
+        ...update,
+      } as never);
+      const started = events.find((e) => e.type === 'session.tool.input.started');
+      const called = events.find((e) => e.type === 'session.tool.called');
+      return {
+        name: (started?.data as { name?: string } | undefined)?.name,
+        input: (called?.data as { input?: unknown } | undefined)?.input,
+      };
+    };
+
+    // Without childSessionUpdates, swarm(action: "add") stays generic 'swarm'.
+    expect(
+      toolNameFor({
+        name: 'swarm',
+        kind: 'other',
+        rawInput: { action: 'add', name: 't01-scanner', brief: 'Scan src' },
+      }).name,
+    ).toBe('swarm');
+
+    // With childSessionUpdates, swarm(action: "add") (case-insensitive) promotes to 'task' and uses name -> description.
+    for (const action of ['add', 'ADD', 'Add']) {
+      const promoted = toolNameFor(
+        {
+          name: 'swarm',
+          kind: 'other',
+          rawInput: { action, name: 't01-scanner', brief: 'Scan src', model: 'flash', workspace: 'inherit' },
+        },
+        { childSessionUpdates: true },
+      );
+      expect(promoted.name).toBe('task');
+      expect(promoted.input).toMatchObject({
+        action,
+        name: 't01-scanner',
+        brief: 'Scan src',
+        description: 't01-scanner',
+      });
+    }
+
+    // Management swarm actions stay generic 'swarm' even when childSessionUpdates is enabled.
+    for (const action of ['title', 'status', 'models', 'model', 'kill']) {
+      expect(
+        toolNameFor(
+          { name: 'swarm', kind: 'other', rawInput: { action, name: 't01-scanner' } },
+          { childSessionUpdates: true },
+        ).name,
+      ).toBe('swarm');
+    }
+
+    // description/role/title take precedence over name in withClientInputKey().
+    expect(
+      withClientInputKey({ description: 'Keep', name: 'Ignored' }, 'other', 'swarm', 'task'),
+    ).toEqual({ description: 'Keep', name: 'Ignored' });
+    expect(
+      withClientInputKey({ name: 't01-scanner', brief: 'Scan src' }, 'other', 'swarm', 'task'),
+    ).toEqual({ name: 't01-scanner', brief: 'Scan src', description: 't01-scanner' });
+  });
+
+  it('arms onSubagentToolCall with late conversation_id and matches childCard by exact UUID first then brief fallback', () => {
+    const state = new BridgeState();
+    const events: BridgeEvent[] = [];
+    const sink = {
+      emit(event: Omit<BridgeEvent, 'id'>) {
+        const framed = { ...event, id: `e${events.length}` } as BridgeEvent;
+        events.push(framed);
+        return framed;
+      },
+    };
+    const subagentCalls: Array<{ sessionId: string; hint?: string }> = [];
+    const translator = new AcpTranslator(
+      state,
+      sink,
+      LOCATION,
+      () => {},
+      'acp',
+      undefined,
+      (rec, hint) => subagentCalls.push({ sessionId: rec.session.id, hint }),
+    );
+    translator.setChildSessionUpdates(true);
+    const record = state.createSession(LOCATION);
+    const msgId = translator.beginTurn(record);
+
+    const uuid1 = '941d23b9-d23d-4e6d-b109-56dbe7130ce6';
+    const uuid2 = '841d23b9-d23d-4e6d-b109-56dbe7130ce7';
+    const uuid3 = '741d23b9-d23d-4e6d-b109-56dbe7130ce8';
+
+    // Two parallel swarm(action: "add") calls with identical brief: only exact UUID can disambiguate them.
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'swarm-1',
+      name: 'swarm',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { action: 'add', name: 't01-a', brief: 'Check module' },
+    });
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'swarm-2',
+      name: 'swarm',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { action: 'add', name: 't02-b', brief: 'Check module' },
+    });
+    expect(subagentCalls).toEqual([
+      { sessionId: record.session.id, hint: undefined },
+      { sessionId: record.session.id, hint: undefined },
+    ]);
+
+    // Late conversation_id arrives via content JSON on swarm-1 and via rawOutput on swarm-2.
+    translator.apply(record, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'swarm-1',
+      status: 'completed',
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify({ status: 'added', name: 't01-a', model: 'flash', conversation_id: uuid1 }),
+        },
+      ],
+    });
+    translator.apply(record, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'swarm-2',
+      status: 'completed',
+      rawOutput: { status: 'added', name: 't02-b', model: 'flash', conversation_id: uuid2 },
+    });
+    expect(subagentCalls.slice(2)).toEqual([
+      { sessionId: record.session.id, hint: uuid1 },
+      { sessionId: record.session.id, hint: uuid2 },
+    ]);
+
+    // Unrelated third child update arrives BEFORE swarm-3 arrives: must NOT steal swarm-1/2 or bind early.
+    const earlyTitle = translator.applyChildUpdate(
+      record,
+      {
+        childSessionId: uuid3,
+        type: 'update',
+        prompt: 'You have just started. Check module',
+        update: { sessionUpdate: 'tool_call', toolCallId: 'c3-1', name: 'read', title: 'read', kind: 'read' },
+      },
+      'ses_vis_3',
+    );
+    expect(earlyTitle).toBeUndefined();
+
+    // Bind uuid2 then uuid1 by exact UUID match (reverse order).
+    expect(
+      translator.applyChildUpdate(
+        record,
+        { childSessionId: uuid2, type: 'status', status: 'running', prompt: 'You have just started' },
+        'ses_vis_2',
+      ),
+    ).toBe('t02-b');
+    expect(
+      translator.applyChildUpdate(
+        record,
+        { childSessionId: uuid1, type: 'status', status: 'running', prompt: 'You have just started' },
+        'ses_vis_1',
+      ),
+    ).toBe('t01-a');
+
+    // Now swarm-3 arrives and receives uuid3 on update -> queued progress for uuid3 flushes onto swarm-3.
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'swarm-3',
+      name: 'swarm',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { action: 'add', name: 't03-c', brief: 'Inspect routes' },
+    });
+    translator.apply(record, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'swarm-3',
+      status: 'completed',
+      content: [{ type: 'text', text: JSON.stringify({ status: 'added', conversation_id: uuid3 }) }],
+    });
+
+    const parts = state.partsOf(record, msgId).filter((p): p is ToolPart => p.type === 'tool');
+    expect(parts.find((p) => p.callID === 'swarm-1')?.state.metadata).toMatchObject({
+      status: 'running',
+      sessionID: 'ses_vis_1',
+      subagent: uuid1,
+    });
+    expect(parts.find((p) => p.callID === 'swarm-2')?.state.metadata).toMatchObject({
+      status: 'running',
+      sessionID: 'ses_vis_2',
+      subagent: uuid2,
+    });
+    expect(parts.find((p) => p.callID === 'swarm-3')?.state.metadata).toMatchObject({
+      status: 'running',
+      sessionID: 'ses_vis_3',
+      subagent: uuid3,
+    });
+
+    // Brief fallback matching works when conversation_id hasn't arrived yet.
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'swarm-4',
+      name: 'swarm',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { action: 'add', name: 't04-d', brief: 'Audit auth middleware' },
+    });
+    expect(
+      translator.applyChildUpdate(
+        record,
+        {
+          childSessionId: '44444444-4444-4444-8444-444444444444',
+          type: 'status',
+          status: 'running',
+          prompt: 'You have just started. Your assignment:\nAudit auth middleware',
+        },
+        'ses_vis_4',
+      ),
+    ).toBe('t04-d');
+  });
+
   it('an empty agent chunk creates no assistant row (measured: three meta lines under a reply)', () => {
     // qwen sent three empty `agent_message_chunk` frames after a turn on the owner's session. Each
     // one used to open an assistant row (`ensureMessage` → `beginTurn`) and be closed by the 300 ms

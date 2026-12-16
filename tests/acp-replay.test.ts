@@ -591,11 +591,27 @@ describe('historyFromReplay tool normalization and diff parity', () => {
         status: 'completed',
         rawInput: { Action: 'list' },
       }),
+      u('tool_call', {
+        toolCallId: 'c-swarm-add',
+        name: 'swarm',
+        kind: 'other',
+        status: 'completed',
+        rawInput: { action: 'add', name: 't01-scanner', brief: 'scan' },
+      }),
+      u('tool_call', {
+        toolCallId: 'c-swarm-status',
+        name: 'swarm',
+        kind: 'other',
+        status: 'completed',
+        rawInput: { action: 'status' },
+      }),
     ];
 
     const withoutCap = historyFromReplay(replayUpdates);
     expect(withoutCap[1]!.tools![0]).toMatchObject({ callId: 'c-inv', name: 'invoke_subagent' });
     expect(withoutCap[1]!.tools![1]).toMatchObject({ callId: 'c-mgmt', name: 'manage_subagents' });
+    expect(withoutCap[1]!.tools![2]).toMatchObject({ callId: 'c-swarm-add', name: 'swarm' });
+    expect(withoutCap[1]!.tools![3]).toMatchObject({ callId: 'c-swarm-status', name: 'swarm' });
 
     const withCap = historyFromReplay(replayUpdates, { childSessionUpdates: true } as never);
     expect(withCap[1]!.tools![0]).toMatchObject({
@@ -610,5 +626,16 @@ describe('historyFromReplay tool normalization and diff parity', () => {
       },
     });
     expect(withCap[1]!.tools![1]).toMatchObject({ callId: 'c-mgmt', name: 'manage_subagents' });
+    expect(withCap[1]!.tools![2]).toMatchObject({
+      callId: 'c-swarm-add',
+      name: 'task',
+      input: {
+        action: 'add',
+        name: 't01-scanner',
+        brief: 'scan',
+        description: 't01-scanner',
+      },
+    });
+    expect(withCap[1]!.tools![3]).toMatchObject({ callId: 'c-swarm-status', name: 'swarm' });
   });
 });

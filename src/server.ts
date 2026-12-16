@@ -7937,7 +7937,10 @@ export class BridgeServer {
         agent.off('update', onReplayUpdate);
         loadTranslator?.unmute();
       }
-      const entries = historyFromReplay(replay, { directory });
+      const entries = historyFromReplay(replay, {
+        directory,
+        childSessionUpdates: agent.capabilities.childSessionUpdates || this.localSubagentTapEnabled,
+      });
       record.history = entries.map((entry) =>
         toSessionMessage(entry, record, record.backendName ?? PLACEHOLDER_BACKEND, this.defaultModel()),
       );
