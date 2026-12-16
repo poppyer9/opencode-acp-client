@@ -5951,9 +5951,13 @@ export class BridgeServer {
       // wins in memory, the map keeps the latest name for a restore.
       (rec) => this.persistTitle(rec),
       // Lazily arm `--bridge-local-tap` only once a root session actually triggers or wakes a subagent.
-      (rec, hintChildUuid) => {
+      (rec, hintChildId) => {
         const agent = this.agents.get(rec.session.id);
-        if (agent) this.maybeRegisterLocalTapParent(rec, agent, hintChildUuid);
+        if (agent) this.maybeRegisterLocalTapParent(rec, agent, hintChildId);
+      },
+      (_rootRecord, childSessionId, cardTitle) => {
+        const childRecord = this.recordForAgentSession(childSessionId);
+        if (childRecord) this.maybeAdoptChildCardTitle(childRecord, cardTitle);
       },
     );
     this.translators.set(record.session.id, translator);
@@ -6258,6 +6262,12 @@ export class BridgeServer {
     const parentTranslator = this.attachTranslator(parentRecord, agent);
     if (options?.readOnlyTap) parentTranslator.setChildSessionUpdates(true);
     const matchedCardTitle = parentTranslator.applyChildUpdate(parentRecord, event, childRecord.session.id);
+    if (matchedCardTitle) {
+      this.maybeAdoptChildCardTitle(childRecord, matchedCardTitle);
+    }
+  }
+
+  private maybeAdoptChildCardTitle(childRecord: SessionRecord, matchedCardTitle: string): void {
     if (
       matchedCardTitle &&
       childRecord.session.title === 'Subagent' &&

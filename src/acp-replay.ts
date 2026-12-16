@@ -304,7 +304,8 @@ export function historyFromReplay(
         if (
           tool.name !== 'patch' &&
           ((!tracker.hasSubstantialInput && tracker.rawInput !== undefined && !isPartialToolInput(tracker.rawInput)) ||
-            (gotDiff && tool.name !== 'write'))
+            (gotDiff && tool.name !== 'write') ||
+            (tool.name === 'swarm' && Boolean(options?.childSessionUpdates)))
         ) {
           tracker.hasSubstantialInput = true;
           tool.name = resolveSubagentOrInferToolName(
