@@ -492,4 +492,14 @@ export const EVENT = {
   reasoningEnded: 'session.reasoning.ended',
   turnWait: 'turn.wait',
   turnIdle: 'turn.idle',
+  /**
+   * Fork-only: emitted when an `agy` tool call writes/edits inside `brain/<acpSessionId>/`
+   * (`packages/schema/src/artifact.ts` declares `artifact.updated` with `{}` + `location`).
+   */
+  artifactUpdated: 'artifact.updated',
+  /**
+   * Fork-only: client toast notification (`packages/tui/src/app.tsx` reads
+   * `{ title?, message, variant?, duration? }` on `tui.toast.show`).
+   */
+  tuiToastShow: 'tui.toast.show',
 } as const;

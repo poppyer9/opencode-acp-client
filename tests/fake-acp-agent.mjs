@@ -90,7 +90,7 @@
 import process from 'node:process'
 import { randomUUID } from 'node:crypto'
 import { spawn as spawnChild } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, writeFileSync as writeChildPid } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 // FAKE_ACP_SPAWN_CHILD=<pid file>: fork a helper that outlives a naive `child.kill`
@@ -99,7 +99,7 @@ if (process.env.FAKE_ACP_SPAWN_CHILD) {
   const helper = spawnChild(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
     stdio: 'ignore',
   })
-  if (helper.pid) writeChildPid(process.env.FAKE_ACP_SPAWN_CHILD, String(helper.pid))
+  if (helper.pid) writeFileSync(process.env.FAKE_ACP_SPAWN_CHILD, String(helper.pid))
 }
 
 
@@ -1033,12 +1033,12 @@ async function runPrompt(sessionId, prompt) {
           }),
         ]
         if (delayLine2Ms > 0) {
-          writeChildPid(filePath, line1 + '\n')
+          writeFileSync(filePath, line1 + '\n')
           setTimeout(() => {
             appendFileSync(filePath, rest.join('\n') + '\n')
           }, delayLine2Ms)
         } else {
-          writeChildPid(filePath, [line1, ...rest].join('\n') + '\n')
+          writeFileSync(filePath, [line1, ...rest].join('\n') + '\n')
         }
       }
 
@@ -1122,7 +1122,7 @@ async function runPrompt(sessionId, prompt) {
           }),
         )
       }
-      writeChildPid(join(logsDir, 'transcript.jsonl'), lines.join('\n') + '\n')
+      writeFileSync(join(logsDir, 'transcript.jsonl'), lines.join('\n') + '\n')
     }
 
     writeTranscript(childUuid, 'Inspect README.md', false)
@@ -1730,6 +1730,75 @@ async function runPrompt(sessionId, prompt) {
       content: [{ type: 'content', content: { type: 'text', text: 'Web search cancelled' } }],
       rawOutput: { metadata: {}, error: 'Web search cancelled' },
     })
+  }
+  const emitArtifactFileTool = (toolCallId, name, title, target, content, rawInput, locations) => {
+    mkdirSync(join(target, '..'), { recursive: true })
+    writeFileSync(target, content)
+    update(sessionId, {
+      sessionUpdate: 'tool_call',
+      toolCallId,
+      name,
+      title,
+      kind: 'edit',
+      status: 'in_progress',
+      rawInput,
+      ...(locations ? { locations } : {}),
+    })
+    update(sessionId, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId,
+      status: 'completed',
+      rawOutput: {},
+    })
+  }
+  if (process.env.FAKE_ACP_ARTIFACT_DIR && process.env.FAKE_ACP_ARTIFACT_WRITE) {
+    const rel = process.env.FAKE_ACP_ARTIFACT_WRITE
+    const target = join(process.env.FAKE_ACP_ARTIFACT_DIR, 'brain', sessionId, rel)
+    const body = `# Generated ${rel}\n`
+    emitArtifactFileTool(
+      'call-art-write',
+      'write_file',
+      `Write ${rel}`,
+      target,
+      body,
+      { Path: target, Content: body, Overwrite: true },
+    )
+  }
+  if (process.env.FAKE_ACP_ARTIFACT_DIR && process.env.FAKE_ACP_ARTIFACT_EDIT) {
+    const rel = process.env.FAKE_ACP_ARTIFACT_EDIT
+    const target = join(process.env.FAKE_ACP_ARTIFACT_DIR, 'brain', sessionId, rel)
+    emitArtifactFileTool(
+      'call-art-edit',
+      'edit_file',
+      `Edit ${rel}`,
+      target,
+      `# Edited ${rel}\n`,
+      { Path: target, Target: 'old', Replacement: 'new' },
+    )
+  }
+  if (process.env.FAKE_ACP_ARTIFACT_DIR && process.env.FAKE_ACP_ARTIFACT_LOCATIONS_ONLY) {
+    const rel = process.env.FAKE_ACP_ARTIFACT_LOCATIONS_ONLY
+    const target = join(process.env.FAKE_ACP_ARTIFACT_DIR, 'brain', sessionId, rel)
+    emitArtifactFileTool(
+      'call-art-loc',
+      'edit',
+      `Patch ${rel}`,
+      target,
+      `# Patched ${rel}\n`,
+      { patch: '*** Update File' },
+      [{ path: target }],
+    )
+  }
+  if (process.env.FAKE_ACP_ARTIFACT_DIR && process.env.FAKE_ACP_ARTIFACT_SYSTEM_WRITE === '1') {
+    const target = join(process.env.FAKE_ACP_ARTIFACT_DIR, 'brain', sessionId, '.system_generated', 'logs', 'trace.txt')
+    emitArtifactFileTool(
+      'call-sys-write',
+      'write_file',
+      'Write trace.txt',
+      target,
+      'internal log\n',
+      { Path: target, Content: 'internal log\n', Overwrite: true },
+    )
   }
 
   if (process.env.FAKE_ACP_TODO === '1') {

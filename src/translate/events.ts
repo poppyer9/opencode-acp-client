@@ -148,6 +148,7 @@ export class AcpTranslator {
   private toolInputs = new Map<string, unknown>();
   private readonly toolParts = new Map<string, string>();
   private readonly toolFileSources = new Map<string, MetadataFileSource>();
+  private readonly toolLocations = new Map<string, unknown[]>();
   /**
    * Delegated runs per root session: the child's progress and the card that reports it.
    * Fed by `opencode/session/child_update`; see `applyChildUpdate`.
@@ -207,6 +208,17 @@ export class AcpTranslator {
       rootRecord: SessionRecord,
       childSessionId: string,
       cardTitle: string,
+    ) => void,
+    /** Called once when a tool call transitions to `completed`. */
+    private readonly onToolCompleted?: (
+      record: SessionRecord,
+      info: {
+        toolName: string;
+        reportedName?: string;
+        input: unknown;
+        locations?: unknown;
+        metadata?: Record<string, unknown>;
+      },
     ) => void,
   ) {}
 
@@ -1376,6 +1388,9 @@ export class AcpTranslator {
     const previous = this.toolInputs.get(callId);
     const merged = mergeToolInput(previous, raw);
     if (merged !== undefined) this.toolInputs.set(callId, merged);
+    if (Array.isArray(update['locations']) && update['locations'].length > 0) {
+      this.toolLocations.set(callId, update['locations']);
+    }
 
     const title = typeof update['title'] === 'string' ? update['title'] : '';
     const isCodexSubagent = isCodex && SUBAGENT_VERB_TITLE.test(title);
@@ -1577,7 +1592,19 @@ export class AcpTranslator {
     const toolResult = part.type === 'tool' ? part.state.output : undefined;
     if (status === 'completed') {
       this.emitToolSuccessEvent(record, messageId, id, mergedMetadata, displayText(toolResult) ?? '');
+      if (existing?.type !== 'tool' || existing.state.status !== 'completed') {
+        const locations = this.toolLocations.get(callId) ?? update['locations'];
+        this.onToolCompleted?.(record, {
+          toolName: name,
+          ...(typeof reportedName === 'string' ? { reportedName } : {}),
+          input: normalized,
+          ...(locations !== undefined ? { locations } : {}),
+          metadata: mergedMetadata,
+        });
+      }
+      this.toolLocations.delete(callId);
     } else if (status === 'error') {
+      this.toolLocations.delete(callId);
       this.sink.emit({
         type: EVENT.toolFailed,
         data: {

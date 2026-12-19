@@ -131,6 +131,17 @@ import {
 import type { ChildSessionEvent } from './subagent-sessions.js';
 import { PACKAGE_NAME, PACKAGE_VERSION } from './upgrade.js';
 import { LocalSubagentTap, resolveAgyAppDataDir } from './local-subagent-tap.js';
+import {
+  AGY_ARTIFACT_PROVIDERS,
+  createAgyArtifactStore,
+  extractArtifactCandidatePaths,
+  isAgyAgentCommand,
+  isAgyAgentName,
+  isArtifactWriteTool,
+  resolveBrainArtifactRelPath,
+  type AgyArtifactStore,
+  type AgySessionBinding,
+} from './agy-artifacts.js';
 import { SseHub } from './sse.js';
 import { AcpTranslator } from './translate/events.js';
 import { buildPermissionRequestInfo } from './translate/permissions.js';
@@ -302,6 +313,8 @@ export interface BridgeServerOptions {
   localSubagentTapDir?: string;
   /** Override poll interval (ms) for `localSubagentTap` in tests. */
   localSubagentTapPollMs?: number;
+  /** Override Antigravity `appDataDir` for `/api/experimental/artifacts` (also enables artifacts in tests). */
+  agyArtifactsDir?: string;
   onLog?: (line: string) => void;
 }
 
@@ -1884,6 +1897,82 @@ export class BridgeServer {
       const terminalSessionId = decodeURIComponent(terminalMatch[1]!);
       if (this.state.get(terminalSessionId)) this.promoteForeground(terminalSessionId);
       located([]);
+      return;
+    }
+    // Fork-only `/api/experimental/artifacts` endpoints for Antigravity (`agy`) brain/ & scratch/.
+    const artifactNotFound = (artifactID: string): void => {
+      json({ error: `artifact not found: ${artifactID}` }, 404);
+    };
+    if (path === '/api/experimental/artifacts/providers' && method === 'GET') {
+      located(this.isAgyArtifactsEnabled() ? AGY_ARTIFACT_PROVIDERS : []);
+      return;
+    }
+    if (path === '/api/experimental/artifacts' && method === 'GET') {
+      if (!this.isAgyArtifactsEnabled()) {
+        located([]);
+        return;
+      }
+      const filterSessionId = url.searchParams.get('sessionID') ?? undefined;
+      const filterProvider = url.searchParams.get('provider') ?? undefined;
+      const items = await this.agyArtifactStore().list({
+        ...(filterSessionId ? { sessionID: filterSessionId } : {}),
+        ...(filterProvider ? { provider: filterProvider } : {}),
+      });
+      located(items);
+      return;
+    }
+    const rawPathname = (req.url ?? '/').split('?')[0] ?? '/';
+    const artifactViewMatch = /^\/api\/experimental\/artifacts\/([^/]+)\/view(?:\/(.*))?$/.exec(rawPathname);
+    if (artifactViewMatch && method === 'GET') {
+      const artifactID = decodeURIComponent(artifactViewMatch[1]!);
+      const rawSubpath = artifactViewMatch[2];
+      if (!this.isAgyArtifactsEnabled()) {
+        artifactNotFound(artifactID);
+        return;
+      }
+      const store = this.agyArtifactStore();
+      if (rawSubpath === undefined) {
+        if (!(await store.has(artifactID))) {
+          artifactNotFound(artifactID);
+          return;
+        }
+        res.writeHead(308, {
+          location: `/api/experimental/artifacts/${encodeURIComponent(artifactID)}/view/${url.search}`,
+        });
+        res.end();
+        return;
+      }
+      const result = await store.view(artifactID, rawSubpath);
+      if (result.status === 'forbidden') {
+        json({ error: 'forbidden' }, 403);
+        return;
+      }
+      if (result.status === 'not_found') {
+        artifactNotFound(artifactID);
+        return;
+      }
+      res.writeHead(200, {
+        'content-type': result.mime,
+        'cache-control': 'private, no-cache',
+        'content-security-policy': 'sandbox allow-scripts',
+        'x-content-type-options': 'nosniff',
+      });
+      res.end(result.bytes);
+      return;
+    }
+    const artifactGetMatch = /^\/api\/experimental\/artifacts\/([^/]+)$/.exec(path);
+    if (artifactGetMatch && method === 'GET') {
+      const artifactID = decodeURIComponent(artifactGetMatch[1]!);
+      if (!this.isAgyArtifactsEnabled()) {
+        artifactNotFound(artifactID);
+        return;
+      }
+      const content = await this.agyArtifactStore().get(artifactID);
+      if (!content) {
+        artifactNotFound(artifactID);
+        return;
+      }
+      located(content);
       return;
     }
     // v2.1's TUI reads the MCP list during startup (v2.0 used `/mcp`). An empty
@@ -5970,6 +6059,9 @@ export class BridgeServer {
         const childRecord = this.recordForAgentSession(childSessionId);
         if (childRecord) this.maybeAdoptChildCardTitle(childRecord, cardTitle);
       },
+      (rec, info) => {
+        this.maybeEmitArtifactUpdated(rec, info);
+      },
     );
     this.translators.set(record.session.id, translator);
     return translator;
@@ -6290,6 +6382,74 @@ export class BridgeServer {
       this.hub.emit({
         type: EVENT.sessionRenamed,
         data: { sessionID: childRecord.session.id, title: matchedCardTitle },
+        location: this.location,
+      });
+    }
+  }
+
+  private hasAgyAgentIdentity(): boolean {
+    for (const agent of this.agents.values()) {
+      if (isAgyAgentName(agent.capabilities.agentName)) return true;
+    }
+    return false;
+  }
+
+  private isAgyArtifactsEnabled(): boolean {
+    return (
+      Boolean(this.options.agyArtifactsDir) ||
+      isAgyAgentCommand(this.options.command, this.options.typedCommand) ||
+      this.hasAgyAgentIdentity()
+    );
+  }
+
+  private agyArtifactsAppDataDir(): string {
+    return (
+      this.options.agyArtifactsDir ??
+      this.options.localSubagentTapDir ??
+      resolveAgyAppDataDir(this.options.args ?? [])
+    );
+  }
+
+  private agyArtifactStore(): AgyArtifactStore {
+    const bindings: AgySessionBinding[] = [];
+    for (const record of this.state.all()) {
+      if (record.acpSessionId) {
+        bindings.push({ sessionID: record.session.id, acpSessionId: record.acpSessionId });
+      }
+    }
+    return createAgyArtifactStore(this.agyArtifactsAppDataDir(), bindings);
+  }
+
+  private maybeEmitArtifactUpdated(
+    record: SessionRecord,
+    info: {
+      toolName: string;
+      reportedName?: string;
+      input: unknown;
+      locations?: unknown;
+      metadata?: Record<string, unknown>;
+    },
+  ): void {
+    if (!this.isAgyArtifactsEnabled() || !record.acpSessionId) return;
+    if (!isArtifactWriteTool(info.toolName, info.reportedName)) return;
+    const appDataDir = this.agyArtifactsAppDataDir();
+    const baseDir = record.directory ?? this.options.directory;
+    const emittedRelPaths = new Set<string>();
+    for (const candidate of extractArtifactCandidatePaths(info.input, info.locations, info.metadata)) {
+      const relPath = resolveBrainArtifactRelPath(appDataDir, record.acpSessionId, candidate, baseDir);
+      if (!relPath || emittedRelPaths.has(relPath)) continue;
+      emittedRelPaths.add(relPath);
+      this.hub.emit({
+        type: EVENT.artifactUpdated,
+        data: {},
+        location: this.location,
+      });
+      this.hub.emit({
+        type: EVENT.tuiToastShow,
+        data: {
+          message: `Artifact updated: ${relPath} — /artifact to review`,
+          variant: 'info',
+        },
         location: this.location,
       });
     }
