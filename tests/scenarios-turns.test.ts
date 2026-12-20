@@ -342,9 +342,50 @@ describe('an agent that reports usage', () => {
     // the model's `limit.context`, so the catalog must carry the agent's number
     // instead of the 1M fallback.
     const catalog = (await (await fetch(`${url}/api/model`)).json()) as {
-      data: Array<{ limit?: { context?: number } }>;
+      data: Array<{ id?: string; limit?: { context?: number } }>;
     };
     expect(catalog.data[0]?.limit?.context).toBe(200000);
+  });
+
+  it('emits model.updated when usage_update changes context size, scopes size to the active model, and clears it on model switch', async () => {
+    const url = await start('usage');
+    const session = await createSession(url);
+
+    // Before any usage_update, models carry the 1M fallback.
+    const before = (await (await fetch(`${url}/api/model`)).json()) as {
+      data: Array<{ id?: string; limit?: { context?: number } }>;
+    };
+    expect(before.data.find((m) => m.id === 'model-1')?.limit?.context).toBe(1_000_000);
+    expect(before.data.find((m) => m.id === 'model-2')?.limit?.context).toBe(1_000_000);
+
+    // Turn 1 emits usage_update (size: 200_000) -> must broadcast model.updated so TUI refreshes /api/model.
+    const stream = await sseDuring(url, () => runTurn(url, session, 'size-check'));
+    const turnEvents = parseSseEvents(stream);
+    expect(turnEvents.some((event) => event.type === 'model.updated')).toBe(true);
+
+    // Only the active model (model-1) gets 200_000; inactive model-2 stays on the 1M fallback.
+    const afterTurn = (await (await fetch(`${url}/api/model`)).json()) as {
+      data: Array<{ id?: string; limit?: { context?: number } }>;
+    };
+    expect(afterTurn.data.find((m) => m.id === 'model-1')?.limit?.context).toBe(200_000);
+    expect(afterTurn.data.find((m) => m.id === 'model-2')?.limit?.context).toBe(1_000_000);
+
+    // Switching to model-2 clears model-1's stale context size so model-2 does not inherit 200_000.
+    const switchStream = await sseDuring(url, async () => {
+      const res = await fetch(`${url}/api/session/${session}/model`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: { providerID: 'fake', id: 'model-2' } }),
+      });
+      expect(res.status).toBe(204);
+    });
+    const switchEvents = parseSseEvents(switchStream);
+    expect(switchEvents.some((event) => event.type === 'model.updated')).toBe(true);
+
+    const afterSwitch = (await (await fetch(`${url}/api/model`)).json()) as {
+      data: Array<{ id?: string; limit?: { context?: number } }>;
+    };
+    expect(afterSwitch.data.find((m) => m.id === 'model-2')?.limit?.context).toBe(1_000_000);
   });
 
   it('preserves context tokens on session.step.ended when a pure usage_update session is interrupted on Turn 2', async () => {

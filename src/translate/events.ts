@@ -969,6 +969,11 @@ export class AcpTranslator {
     return this.lastContextSize.get(sessionId);
   }
 
+  /** Clear the cached context window when the session switches to a different model. */
+  clearContextWindow(sessionId: string): void {
+    this.lastContextSize.delete(sessionId);
+  }
+
   /** Read-only snapshot of an active tool call for permission linkage (`source`, input, metadata). */
   activeToolContext(record: SessionRecord, toolCallId: string | undefined): ActiveToolContext | undefined {
     if (!toolCallId) return undefined;

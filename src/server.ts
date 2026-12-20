@@ -5801,6 +5801,7 @@ export class BridgeServer {
     }
     const prevOptions = agent.configOptionsFor(record.acpSessionId);
     const prevModeOpt = prevOptions.find(isModeOption);
+    const prevModel = modelFromConfigOptions(prevOptions);
     {
       // One line per update: which option changed and to what. Without it "the variant flickered
       // three times" has no evidence to look at — the TUI's `Switched variant to X` lines come from
@@ -5817,6 +5818,14 @@ export class BridgeServer {
       : '';
     const prevEffort = variantFromConfigOptions(prevOptions);
     agent.applyConfigOptions(record.acpSessionId ?? record.session.id, options);
+    const updatedModel = modelFromConfigOptions(options);
+    if (
+      prevModel &&
+      updatedModel &&
+      (prevModel.providerID !== updatedModel.providerID || prevModel.modelID !== updatedModel.modelID)
+    ) {
+      this.translators.get(record.session.id)?.clearContextWindow(record.session.id);
+    }
     if (
       options.some(
         (option) =>
@@ -6305,7 +6314,11 @@ export class BridgeServer {
       }
       return;
     }
+    const prevContextWindow = translator.contextWindowFor(record.session.id);
     translator.apply(record, update);
+    if (translator.contextWindowFor(record.session.id) !== prevContextWindow) {
+      this.emitModelUpdated(record);
+    }
     if (!options?.skipOutOfTurnSettle && !this.promptsInFlight.has(record.session.id) && record.busy) {
       this.scheduleOutOfTurnSettle(record, agent);
     }
@@ -6851,13 +6864,26 @@ export class BridgeServer {
     };
 
     for (const { record, agent } of live) {
-      for (const option of agent.configOptionsFor(record.acpSessionId)) {
+      const options = agent.configOptionsFor(record.acpSessionId);
+      const standardId = record.acpSessionId
+        ? agent.standardModelsFor(record.acpSessionId)?.currentModelId
+        : undefined;
+      const activeModel =
+        modelFromConfigOptions(options) ??
+        (typeof standardId === 'string' && standardId.length > 0 ? parseModelValue(standardId) : undefined) ??
+        (record.model ? { providerID: record.model.providerID, modelID: record.model.modelID } : undefined);
+      const sessionContextWindow = this.translators.get(record.session.id)?.contextWindowFor(record.session.id);
+      for (const option of options) {
         if (!isModelOption(option)) continue;
         for (const choice of modelChoicesOf(option)) {
           const parsed = parseModelValue(choice.value);
           if (!parsed.modelID) continue;
-          const contextWindow = this.translators.get(record.session.id)?.contextWindowFor(record.session.id);
-          add(choice.groupId ?? parsed.providerID ?? PLACEHOLDER_BACKEND, parsed.modelID, choice.name, contextWindow);
+          const providerID = choice.groupId ?? parsed.providerID ?? PLACEHOLDER_BACKEND;
+          const matchesActive =
+            !activeModel ||
+            (parsed.modelID === activeModel.modelID &&
+              (!activeModel.providerID || providerID === activeModel.providerID));
+          add(providerID, parsed.modelID, choice.name, matchesActive ? sessionContextWindow : undefined);
         }
       }
       if (models.length > 0) break;
@@ -8065,6 +8091,8 @@ export class BridgeServer {
         );
         await this.applyVariant(record, agent, acpSessionId, nextVariant, previousVariant);
       });
+      this.translators.get(record.session.id)?.clearContextWindow(record.session.id);
+      this.emitModelUpdated(record);
       this.log(`[bridge] model -> ${nextModel.providerID}/${nextModel.modelID}`);
     }
     const afterSwitch = record.session.model;
