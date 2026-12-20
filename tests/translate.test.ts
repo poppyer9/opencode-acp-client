@@ -1793,6 +1793,89 @@ describe('prompt usage accounting', () => {
       expect((step.data as { native?: unknown })?.native).toEqual(zeroNative);
     }
   });
+
+  it('normalizes inclusive outputTokens to disjoint output when totalTokens proves thoughtTokens is already included', () => {
+    // Case 1: inclusive outputTokens (e.g. Gemini/Antigravity ACP: totalTokens = input + cache + output)
+    const inclusive = harness();
+    inclusive.translator.beginTurn(inclusive.record);
+    inclusive.translator.recordPromptUsage(inclusive.record, {
+      inputTokens: 14_038,
+      outputTokens: 548,
+      thoughtTokens: 546,
+      cachedReadTokens: 0,
+      cachedWriteTokens: 0,
+      totalTokens: 14_586,
+    });
+    inclusive.translator.endTurn(inclusive.record);
+
+    inclusive.translator.beginTurn(inclusive.record);
+    inclusive.translator.recordPromptUsage(inclusive.record, {
+      inputTokens: 3_522,
+      outputTokens: 2_201,
+      thoughtTokens: 1_390,
+      cachedReadTokens: 64_883,
+      cachedWriteTokens: 0,
+      totalTokens: 70_606,
+    });
+    inclusive.translator.endTurn(inclusive.record);
+
+    const incSteps = inclusive.events.filter((e) => e.type === 'session.step.ended');
+    expect((incSteps[0]?.data as { tokens?: unknown })?.tokens).toEqual({
+      input: 14_038,
+      output: 2,
+      reasoning: 546,
+      cache: { read: 0, write: 0 },
+    });
+    expect((incSteps[1]?.data as { tokens?: unknown })?.tokens).toEqual({
+      input: 3_522,
+      output: 811,
+      reasoning: 1_390,
+      cache: { read: 64_883, write: 0 },
+    });
+    expect(inclusive.record.session.tokens).toEqual({
+      input: 17_560,
+      output: 813,
+      reasoning: 1_936,
+      cache: { read: 64_883, write: 0 },
+    });
+
+    // Case 2: disjoint outputTokens (e.g. OpenCode ACP: totalTokens = input + cache + output + thought)
+    const disjoint = harness();
+    disjoint.translator.beginTurn(disjoint.record);
+    disjoint.translator.recordPromptUsage(disjoint.record, {
+      inputTokens: 26_908,
+      outputTokens: 3,
+      thoughtTokens: 10,
+      totalTokens: 26_921,
+    });
+    disjoint.translator.endTurn(disjoint.record);
+
+    const disSteps = disjoint.events.filter((e) => e.type === 'session.step.ended');
+    expect((disSteps[0]?.data as { tokens?: unknown })?.tokens).toEqual({
+      input: 26_908,
+      output: 3,
+      reasoning: 10,
+      cache: { read: 0, write: 0 },
+    });
+
+    // Case 3: totalTokens omitted -> preserve raw outputTokens unchanged
+    const omitted = harness();
+    omitted.translator.beginTurn(omitted.record);
+    omitted.translator.recordPromptUsage(omitted.record, {
+      inputTokens: 1_000,
+      outputTokens: 500,
+      thoughtTokens: 200,
+    });
+    omitted.translator.endTurn(omitted.record);
+
+    const omSteps = omitted.events.filter((e) => e.type === 'session.step.ended');
+    expect((omSteps[0]?.data as { tokens?: unknown })?.tokens).toEqual({
+      input: 1_000,
+      output: 500,
+      reasoning: 200,
+      cache: { read: 0, write: 0 },
+    });
+  });
 });
 
 describe('BridgeState normalization and metadata.files synthesis', () => {

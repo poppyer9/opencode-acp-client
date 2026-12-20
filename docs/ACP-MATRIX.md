@@ -256,11 +256,11 @@ opencode v2 sends **only** the unstable result field and never a `usage_update`
 | `usage_update` | `size` | model `limit.context` (the percentage's denominator) |
 | `usage_update` | `cost` | `cost`, USD only (another currency is not carried) |
 | `PromptResponse.usage` | `inputTokens` | `input` |
-| `PromptResponse.usage` | `outputTokens` | `output` |
+| `PromptResponse.usage` | `outputTokens` | `output` (normalized to `outputTokens - thoughtTokens` when `totalTokens` proves `outputTokens` includes `thoughtTokens`) |
 | `PromptResponse.usage` | `thoughtTokens` | `reasoning` |
 | `PromptResponse.usage` | `cachedReadTokens` | `cache.read` |
 | `PromptResponse.usage` | `cachedWriteTokens` | `cache.write` |
-| `PromptResponse.usage` | `totalTokens` | ignored (the client sums the parts) |
+| `PromptResponse.usage` | `totalTokens` | used to detect inclusive `outputTokens` vs disjoint `thoughtTokens`; not forwarded directly |
 
 This is a client-side compatibility read: nothing non-standard is sent to the agent,
 no capability is claimed, and the field is optional — an agent that stops sending it

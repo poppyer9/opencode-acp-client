@@ -1029,11 +1029,28 @@ export class AcpTranslator {
     this.usageDialect.set(record.session.id, 'prompt');
     const isPromptTransition = prevDialect !== 'prompt';
     const number = (value: unknown): number => (isFiniteNumber(value) ? value : 0);
+    const rawInput = number(raw.inputTokens);
+    const rawOutput = number(raw.outputTokens);
+    const rawReasoning = number(raw.thoughtTokens);
+    const rawCacheRead = number(raw.cachedReadTokens);
+    const rawCacheWrite = number(raw.cachedWriteTokens);
+    const rawTotal = isFiniteNumber(raw.totalTokens) ? raw.totalTokens : undefined;
+    // OpenCode's TokenUsage.Info contract treats `output` and `reasoning` as disjoint
+    // (`output + reasoning` = total generated tokens). Some ACP agents (e.g. OpenCode ACP)
+    // report disjoint counts (`totalTokens = input + cache + output + thoughtTokens`), while
+    // others (e.g. Gemini/Antigravity ACP) report `outputTokens` inclusive of `thoughtTokens`
+    // (`totalTokens = input + cache + output`, without adding `thoughtTokens`). Normalize to
+    // disjoint `output = outputTokens - thoughtTokens` when `totalTokens` proves overlap.
+    const outputIncludesThought =
+      rawTotal !== undefined &&
+      rawReasoning > 0 &&
+      rawOutput >= rawReasoning &&
+      rawTotal === rawInput + rawCacheRead + rawCacheWrite + rawOutput;
     const tokens = {
-      input: number(raw.inputTokens),
-      output: number(raw.outputTokens),
-      reasoning: number(raw.thoughtTokens),
-      cache: { read: number(raw.cachedReadTokens), write: number(raw.cachedWriteTokens) },
+      input: rawInput,
+      output: outputIncludesThought ? rawOutput - rawReasoning : rawOutput,
+      reasoning: rawReasoning,
+      cache: { read: rawCacheRead, write: rawCacheWrite },
     };
     if (isZeroTokens(tokens)) {
       if (isPromptTransition && !isZeroTokens(record.session.tokens)) {

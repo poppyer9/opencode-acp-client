@@ -162,11 +162,11 @@ opencode v2 **只发**这个 unstable 的结果字段，从不发 `usage_update`
 | `usage_update` | `size` | 模型的 `limit.context`（百分比的除数） |
 | `usage_update` | `cost` | `cost`，仅 USD（其它币种不携带） |
 | `PromptResponse.usage` | `inputTokens` | `input` |
-| `PromptResponse.usage` | `outputTokens` | `output` |
+| `PromptResponse.usage` | `outputTokens` | `output`（若 `totalTokens` 证明 `outputTokens` 已包含 `thoughtTokens`，则归一化为 `outputTokens - thoughtTokens`） |
 | `PromptResponse.usage` | `thoughtTokens` | `reasoning` |
 | `PromptResponse.usage` | `cachedReadTokens` | `cache.read` |
 | `PromptResponse.usage` | `cachedWriteTokens` | `cache.write` |
-| `PromptResponse.usage` | `totalTokens` | 忽略（客户端自己把各项相加） |
+| `PromptResponse.usage` | `totalTokens` | 用于判断 `outputTokens` 是否包含 `thoughtTokens`，不直接转发 |
 
 这是**客户端侧的兼容读取**：不向 agent 发送任何非规范字段、不宣告任何能力，字段是
 可选的——agent 不再发它时丢的只是用量表，不是会话。因此记录在这里，而不当作稳定协议保证。
