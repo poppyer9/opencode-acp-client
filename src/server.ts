@@ -4469,6 +4469,8 @@ export class BridgeServer {
     await this.withMutedConfigUpdates(record.session.id, async () => {
       try {
         await agent.setConfig(acpSessionId, 'model', wanted);
+        this.translators.get(record.session.id)?.clearContextWindow(record.session.id);
+        this.emitModelUpdated(record);
         this.log(`[bridge] reconciled model -> ${desired.providerID}/${desired.modelID}`);
       } catch (err) {
         this.log(
@@ -6863,14 +6865,22 @@ export class BridgeServer {
       providers.set(providerID, provider);
     };
 
-    for (const { record, agent } of live) {
-      const options = agent.configOptionsFor(record.acpSessionId);
+    const activeModelOf = (
+      record: SessionRecord,
+      agent: AcpClient,
+    ): { providerID?: string; modelID: string } | undefined => {
+      const fromOptions = modelFromConfigOptions(agent.configOptionsFor(record.acpSessionId));
+      if (fromOptions) return fromOptions;
       const standardId = record.acpSessionId
         ? agent.standardModelsFor(record.acpSessionId)?.currentModelId
         : undefined;
+      return typeof standardId === 'string' && standardId.length > 0 ? parseModelValue(standardId) : undefined;
+    };
+
+    for (const { record, agent } of live) {
+      const options = agent.configOptionsFor(record.acpSessionId);
       const activeModel =
-        modelFromConfigOptions(options) ??
-        (typeof standardId === 'string' && standardId.length > 0 ? parseModelValue(standardId) : undefined) ??
+        activeModelOf(record, agent) ??
         (record.model ? { providerID: record.model.providerID, modelID: record.model.modelID } : undefined);
       const sessionContextWindow = this.translators.get(record.session.id)?.contextWindowFor(record.session.id);
       for (const option of options) {
@@ -6880,9 +6890,9 @@ export class BridgeServer {
           if (!parsed.modelID) continue;
           const providerID = choice.groupId ?? parsed.providerID ?? PLACEHOLDER_BACKEND;
           const matchesActive =
-            !activeModel ||
-            (parsed.modelID === activeModel.modelID &&
-              (!activeModel.providerID || providerID === activeModel.providerID));
+            Boolean(activeModel) &&
+            parsed.modelID === activeModel!.modelID &&
+            (!activeModel!.providerID || providerID === activeModel!.providerID);
           add(providerID, parsed.modelID, choice.name, matchesActive ? sessionContextWindow : undefined);
         }
       }
@@ -6901,14 +6911,7 @@ export class BridgeServer {
     // deepseek-flash. Same shape as the agent-mode list: order the list by the agent's own
     // statement rather than by its menu.
     const current = live
-      .map(({ record, agent }) => {
-        const fromOptions = modelFromConfigOptions(agent.configOptionsFor(record.acpSessionId));
-        if (fromOptions) return fromOptions;
-        const standardId = record.acpSessionId
-          ? agent.standardModelsFor(record.acpSessionId)?.currentModelId
-          : undefined;
-        return typeof standardId === 'string' && standardId.length > 0 ? { modelID: standardId } : undefined;
-      })
+      .map(({ record, agent }) => activeModelOf(record, agent))
       .find((entry): entry is { providerID?: string; modelID: string } => entry !== undefined);
     if (current) {
       const first = models.findIndex(
