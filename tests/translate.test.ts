@@ -1153,6 +1153,12 @@ describe('non-turn session updates do not start a turn', () => {
 });
 
 describe('prompt usage accounting', () => {
+  const zeroNative = {
+    acp: {
+      turnTokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    },
+  };
+
   it('puts usage_update context occupancy in session.step.ended.tokens and full PromptResponse.usage in native.acp.turnTokens', () => {
     const { translator, record, events } = harness();
     translator.beginTurn(record);
@@ -1215,8 +1221,19 @@ describe('prompt usage accounting', () => {
     });
     translator.endTurn(record);
 
+    // Turn 3 omits usage_update entirely while PromptResponse.usage still totals > 1M.
+    translator.beginTurn(record);
+    translator.recordPromptUsage(record, {
+      inputTokens: 80_000,
+      outputTokens: 1_500,
+      thoughtTokens: 400,
+      cachedReadTokens: 1_100_000,
+      cachedWriteTokens: 0,
+    });
+    translator.endTurn(record);
+
     const steps = events.filter((e) => e.type === 'session.step.ended');
-    expect(steps).toHaveLength(2);
+    expect(steps).toHaveLength(3);
     const step2Data = steps[1]?.data as { tokens?: unknown; native?: unknown };
     expect(step2Data?.tokens).toEqual({
       input: 150_000,
@@ -1231,6 +1248,23 @@ describe('prompt usage accounting', () => {
           output: 3_000,
           reasoning: 1_000,
           cache: { read: 1_400_000, write: 0 },
+        },
+      },
+    });
+    const step3Data = steps[2]?.data as { tokens?: unknown; native?: unknown };
+    expect(step3Data?.tokens).toEqual({
+      input: 150_000,
+      output: 0,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
+    });
+    expect(step3Data?.native).toEqual({
+      acp: {
+        turnTokens: {
+          input: 80_000,
+          output: 1_500,
+          reasoning: 400,
+          cache: { read: 1_100_000, write: 0 },
         },
       },
     });
@@ -1485,16 +1519,7 @@ describe('prompt usage accounting', () => {
       reasoning: 0,
       cache: { read: 0, write: 0 },
     });
-    expect((steps[1]?.data as { native?: unknown })?.native).toEqual({
-      acp: {
-        turnTokens: {
-          input: 0,
-          output: 0,
-          reasoning: 0,
-          cache: { read: 0, write: 0 },
-        },
-      },
-    });
+    expect((steps[1]?.data as { native?: unknown })?.native).toEqual(zeroNative);
     expect((steps[2]?.data as { tokens?: unknown; native?: unknown })?.tokens).toEqual({
       input: 7_322,
       output: 699,
@@ -1546,16 +1571,7 @@ describe('prompt usage accounting', () => {
       reasoning: 0,
       cache: { read: 0, write: 0 },
     });
-    expect((steps[1]?.data as { native?: unknown })?.native).toEqual({
-      acp: {
-        turnTokens: {
-          input: 0,
-          output: 0,
-          reasoning: 0,
-          cache: { read: 0, write: 0 },
-        },
-      },
-    });
+    expect((steps[1]?.data as { native?: unknown })?.native).toEqual(zeroNative);
   });
 
   it('keeps context meter on Turn 1 when interrupted after a mid-turn usage_update while zeroing native.acp.turnTokens', () => {
@@ -1576,16 +1592,7 @@ describe('prompt usage accounting', () => {
       reasoning: 0,
       cache: { read: 0, write: 0 },
     });
-    expect((step?.data as { native?: unknown })?.native).toEqual({
-      acp: {
-        turnTokens: {
-          input: 0,
-          output: 0,
-          reasoning: 0,
-          cache: { read: 0, write: 0 },
-        },
-      },
-    });
+    expect((step?.data as { native?: unknown })?.native).toEqual(zeroNative);
   });
 
   it('keeps usage_update context fallback on session.step.ended for pure usage_update agents on normal and subsequent interrupted turns', () => {
@@ -1689,16 +1696,7 @@ describe('prompt usage accounting', () => {
       reasoning: 0,
       cache: { read: 0, write: 0 },
     });
-    expect((steps[0]?.data as { native?: unknown })?.native).toEqual({
-      acp: {
-        turnTokens: {
-          input: 0,
-          output: 0,
-          reasoning: 0,
-          cache: { read: 0, write: 0 },
-        },
-      },
-    });
+    expect((steps[0]?.data as { native?: unknown })?.native).toEqual(zeroNative);
     expect((steps[1]?.data as { tokens?: unknown; native?: unknown })?.tokens).toEqual({
       input: 1_000,
       output: 50,
@@ -1712,16 +1710,7 @@ describe('prompt usage accounting', () => {
       reasoning: 0,
       cache: { read: 0, write: 0 },
     });
-    expect((steps[2]?.data as { native?: unknown })?.native).toEqual({
-      acp: {
-        turnTokens: {
-          input: 0,
-          output: 0,
-          reasoning: 0,
-          cache: { read: 0, write: 0 },
-        },
-      },
-    });
+    expect((steps[2]?.data as { native?: unknown })?.native).toEqual(zeroNative);
   });
 
   it('marks prompt dialect when PromptResponse.usage has all-zero numeric fields, and avoids learning context from a stale snapshot', () => {
@@ -1759,22 +1748,14 @@ describe('prompt usage accounting', () => {
       reasoning: 0,
       cache: { read: 0, write: 0 },
     });
-    expect((firstSteps[0]?.data as { native?: unknown })?.native).toEqual({
-      acp: {
-        turnTokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-      },
-    });
+    expect((firstSteps[0]?.data as { native?: unknown })?.native).toEqual(zeroNative);
     expect((firstSteps[1]?.data as { tokens?: unknown; native?: unknown })?.tokens).toEqual({
       input: 60_000,
       output: 0,
       reasoning: 0,
       cache: { read: 0, write: 0 },
     });
-    expect((firstSteps[1]?.data as { native?: unknown })?.native).toEqual({
-      acp: {
-        turnTokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-      },
-    });
+    expect((firstSteps[1]?.data as { native?: unknown })?.native).toEqual(zeroNative);
 
     // Case 2: Turn 1 interrupted after usage_update leaves lastContextTokens populated;
     // Turn 2 settling cleanly with NO usage_update in Turn 2 must NOT learn 'context'
@@ -1809,11 +1790,7 @@ describe('prompt usage accounting', () => {
         reasoning: 0,
         cache: { read: 0, write: 0 },
       });
-      expect((step.data as { native?: unknown })?.native).toEqual({
-        acp: {
-          turnTokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-        },
-      });
+      expect((step.data as { native?: unknown })?.native).toEqual(zeroNative);
     }
   });
 });

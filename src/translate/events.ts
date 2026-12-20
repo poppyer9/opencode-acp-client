@@ -126,7 +126,7 @@ export class AcpTranslator {
   private readonly openParts = new Map<string, StreamPartState>();
   /** Next 0-based `ordinal` per session+message+kind (`text` / `reasoning`). */
   private readonly partOrdinals = new Map<string, number>();
-  /** Latest ACP `usage_update` context occupancy per session, used only as fallback for non-`PromptResponse.usage` agents. */
+  /** Latest valid ACP `usage_update` context occupancy per session, used on `session.step.ended.tokens` to keep OpenCode's Context meter accurate. */
   private readonly lastContextTokens = new Map<string, TokenUsageInfo>();
   /** Per-turn billing tokens from `PromptResponse.usage`, cleared on `beginTurn`/`endTurn`. */
   private readonly turnPromptTokens = new Map<string, TokenUsageInfo>();
