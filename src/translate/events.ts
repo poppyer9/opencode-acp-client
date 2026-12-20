@@ -595,7 +595,7 @@ export class AcpTranslator {
         ) {
           this.usageDialect.set(record.session.id, 'context');
         }
-        const tokens = this.resolveStepTokens(record.session.id, promptTokens);
+        const { tokens, native } = this.resolveStepUsage(record.session.id, promptTokens, sawUsageUpdate);
         this.sink.emit({
           type: EVENT.stepEnded,
           data: {
@@ -604,6 +604,7 @@ export class AcpTranslator {
             finish: 'stop',
             cost: this.lastCost.get(record.session.id) ?? 0,
             tokens,
+            ...(native ? { native } : {}),
           },
           location: this.location,
         });
@@ -912,19 +913,55 @@ export class AcpTranslator {
   }
 
   /**
-   * Resolve `session.step.ended.tokens` purely from this turn's prompt usage and
-   * the session's learned dialect:
-   * - `prompt` sessions never fall back to mid-turn `usage_update` context counts;
-   * - `context` sessions keep `lastContextTokens` (including on interrupts) so the
-   *   sidebar meter stays intact;
-   * - unknown-dialect turns (first turn per bridge/translator lifetime before any
-   *   usage-bearing turn settles cleanly) emit zeroed tokens.
+   * Resolve `session.step.ended` `{ tokens, native }`:
+   * - `tokens` feeds OpenCode's built-in TUI `Context` meter, so whenever a valid
+   *   `usage_update` snapshot (`lastContextTokens`) exists for a dual-reporting turn
+   *   (received this turn, or needed to keep `total > size` from pinning `>100%`),
+   *   emit `lastContextTokens` on `tokens` and carry full per-turn billing in
+   *   `native.acp.turnTokens` (OpenCode v2 `Session.Message.Native`).
+   * - Pure `PromptResponse.usage` sessions (no `usage_update` seen) keep
+   *   `promptTokens` directly on `tokens` with no `native` override.
+   * - Pure `'context'` sessions keep `lastContextTokens` (including on interrupts)
+   *   with no `native` override.
+   * - `'prompt'` or unknown-dialect turns settling without `promptTokens` (e.g.
+   *   cancelled via Esc or omitted usage) preserve `lastContextTokens` on `tokens`
+   *   so the built-in `Context` meter does not blank out, while setting
+   *   `native.acp.turnTokens` to zeros so usage plugins never leak context occupancy
+   *   as uncached billing input.
    */
-  private resolveStepTokens(sessionId: string, promptTokens: TokenUsageInfo | undefined): TokenUsageInfo {
-    if (promptTokens) return promptTokens;
+  private resolveStepUsage(
+    sessionId: string,
+    promptTokens: TokenUsageInfo | undefined,
+    sawUsageUpdate: boolean,
+  ): { tokens: TokenUsageInfo; native?: { acp: { turnTokens: TokenUsageInfo } } } {
+    const lastContext = this.lastContextTokens.get(sessionId);
+    if (promptTokens) {
+      const size = this.lastContextSize.get(sessionId);
+      const total =
+        promptTokens.input +
+        promptTokens.output +
+        promptTokens.reasoning +
+        promptTokens.cache.read +
+        promptTokens.cache.write;
+      if (lastContext && (sawUsageUpdate || (size !== undefined && total > size))) {
+        return {
+          tokens: lastContext,
+          native: { acp: { turnTokens: promptTokens } },
+        };
+      }
+      return { tokens: promptTokens };
+    }
     const dialect = this.usageDialect.get(sessionId);
-    if (dialect === 'context') return this.lastContextTokens.get(sessionId) ?? zeroTokens();
-    return zeroTokens();
+    if (dialect === 'context') {
+      return { tokens: lastContext ?? zeroTokens() };
+    }
+    if (lastContext) {
+      return {
+        tokens: lastContext,
+        native: { acp: { turnTokens: zeroTokens() } },
+      };
+    }
+    return { tokens: zeroTokens() };
   }
 
   /** The context window the agent reported for this session, if it sent one. */
@@ -1007,12 +1044,11 @@ export class AcpTranslator {
       }
       return;
     }
-    // Deliberate tradeoff (no separate bridge usage ledger): keep the agent's full
-    // per-turn `PromptResponse.usage` on `session.step.ended` even when a multi-step
-    // agentic turn's total exceeds the context window `size`. Dropping `total > size`
-    // silently lost the heaviest turns from TUI usage plugins (e.g. CacheHit / Timeline);
-    // the explicit tradeoff is that the built-in sidebar context meter may temporarily
-    // show >100% until the next smaller turn settles.
+    // Keep the full per-turn `PromptResponse.usage` for this turn. When the session
+    // also provides valid `usage_update` context occupancy, `endTurn` puts
+    // `lastContextTokens` on `session.step.ended.tokens` (so the built-in Context
+    // meter never shows >100%) and attaches this full breakdown under
+    // `session.step.ended.native.acp.turnTokens` for usage plugins (e.g. CacheHit).
     this.turnPromptTokens.set(record.session.id, tokens);
     // `session.usage.updated` carries the cumulative session aggregate (which TUI plugins
     // like CacheHit read via `session.get()`), while `session.step.ended` carries this turn.

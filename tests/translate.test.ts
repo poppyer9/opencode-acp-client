@@ -1153,7 +1153,7 @@ describe('non-turn session updates do not start a turn', () => {
 });
 
 describe('prompt usage accounting', () => {
-  it('preserves PromptResponse.usage on session.step.ended even when total exceeds the context window size', () => {
+  it('puts usage_update context occupancy in session.step.ended.tokens and full PromptResponse.usage in native.acp.turnTokens', () => {
     const { translator, record, events } = harness();
     translator.beginTurn(record);
     translator.apply(record, { sessionUpdate: 'usage_update', used: 180_000, size: 1_048_576 });
@@ -1168,11 +1168,71 @@ describe('prompt usage accounting', () => {
     translator.endTurn(record);
 
     const step = events.find((e) => e.type === 'session.step.ended');
-    expect((step?.data as { tokens?: unknown })?.tokens).toEqual({
-      input: 120_000,
-      output: 5_601,
+    const data = step?.data as { tokens?: unknown; native?: unknown };
+    expect(data?.tokens).toEqual({
+      input: 180_000,
+      output: 0,
       reasoning: 0,
-      cache: { read: 1_700_000, write: 0 },
+      cache: { read: 0, write: 0 },
+    });
+    expect(data?.native).toEqual({
+      acp: {
+        turnTokens: {
+          input: 120_000,
+          output: 5_601,
+          reasoning: 0,
+          cache: { read: 1_700_000, write: 0 },
+        },
+      },
+    });
+  });
+
+  it('falls back to previous valid lastContextTokens on session.step.ended when a later turn omits usage_update or exceeds size and PromptResponse.usage total exceeds size', () => {
+    const { translator, record, events } = harness();
+
+    // Turn 1 establishes context size (1M) and last valid context occupancy (150k).
+    translator.beginTurn(record);
+    translator.apply(record, { sessionUpdate: 'usage_update', used: 150_000, size: 1_000_000 });
+    translator.recordPromptUsage(record, {
+      inputTokens: 100_000,
+      outputTokens: 2_000,
+      thoughtTokens: 500,
+      cachedReadTokens: 1_200_000,
+      cachedWriteTokens: 0,
+    });
+    translator.endTurn(record);
+
+    // Turn 2 sends an implausible usage_update (used > size, rejected by applyUsage),
+    // then PromptResponse.usage totals > 1M.
+    translator.beginTurn(record);
+    translator.apply(record, { sessionUpdate: 'usage_update', used: 1_500_000, size: 1_000_000 });
+    translator.recordPromptUsage(record, {
+      inputTokens: 90_000,
+      outputTokens: 3_000,
+      thoughtTokens: 1_000,
+      cachedReadTokens: 1_400_000,
+      cachedWriteTokens: 0,
+    });
+    translator.endTurn(record);
+
+    const steps = events.filter((e) => e.type === 'session.step.ended');
+    expect(steps).toHaveLength(2);
+    const step2Data = steps[1]?.data as { tokens?: unknown; native?: unknown };
+    expect(step2Data?.tokens).toEqual({
+      input: 150_000,
+      output: 0,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
+    });
+    expect(step2Data?.native).toEqual({
+      acp: {
+        turnTokens: {
+          input: 90_000,
+          output: 3_000,
+          reasoning: 1_000,
+          cache: { read: 1_400_000, write: 0 },
+        },
+      },
     });
   });
 
@@ -1339,11 +1399,24 @@ describe('prompt usage accounting', () => {
     });
     translator.endTurn(record);
 
-    // Per-turn step.ended carries each turn's own tokens (4M on turn 1, 1.7M on turn 2).
+    // Per-turn step.ended keeps pure PromptResponse.usage on turn 1 (no usage_update),
+    // and splits context occupancy (180k) vs billing native.acp.turnTokens (1.7M) on turn 2.
     const steps = events.filter((e) => e.type === 'session.step.ended');
     expect(steps).toHaveLength(2);
-    expect((steps[0]?.data as { tokens?: { cache?: { read?: number } } })?.tokens?.cache?.read).toBe(4_000_000);
-    expect((steps[1]?.data as { tokens?: { cache?: { read?: number } } })?.tokens?.cache?.read).toBe(1_700_000);
+    const step0 = steps[0]?.data as { tokens?: { cache?: { read?: number } }; native?: unknown };
+    const step1 = steps[1]?.data as {
+      tokens?: unknown;
+      native?: { acp?: { turnTokens?: { cache?: { read?: number } } } };
+    };
+    expect(step0?.tokens?.cache?.read).toBe(4_000_000);
+    expect(step0?.native).toBeUndefined();
+    expect(step1?.tokens).toEqual({
+      input: 180_000,
+      output: 0,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
+    });
+    expect(step1?.native?.acp?.turnTokens?.cache?.read).toBe(1_700_000);
 
     // Cumulative session totals on session.usage.updated and record.session.tokens sum both turns (5.7M).
     const finalUsage = events.filter((e) => e.type === 'session.usage.updated').at(-1);
@@ -1406,18 +1479,29 @@ describe('prompt usage accounting', () => {
       reasoning: 2_149,
       cache: { read: 583_172, write: 0 },
     });
-    expect((steps[1]?.data as { tokens?: unknown })?.tokens).toEqual({
-      input: 0,
+    expect((steps[1]?.data as { tokens?: unknown; native?: unknown })?.tokens).toEqual({
+      input: 337_161,
       output: 0,
       reasoning: 0,
       cache: { read: 0, write: 0 },
     });
-    expect((steps[2]?.data as { tokens?: unknown })?.tokens).toEqual({
+    expect((steps[1]?.data as { native?: unknown })?.native).toEqual({
+      acp: {
+        turnTokens: {
+          input: 0,
+          output: 0,
+          reasoning: 0,
+          cache: { read: 0, write: 0 },
+        },
+      },
+    });
+    expect((steps[2]?.data as { tokens?: unknown; native?: unknown })?.tokens).toEqual({
       input: 7_322,
       output: 699,
       reasoning: 158,
       cache: { read: 1_007_730, write: 0 },
     });
+    expect((steps[2]?.data as { native?: unknown })?.native).toBeUndefined();
 
     const finalUsage = events.filter((e) => e.type === 'session.usage.updated').at(-1);
     const expectedCumulative = {
@@ -1456,15 +1540,25 @@ describe('prompt usage accounting', () => {
 
     const steps = events.filter((e) => e.type === 'session.step.ended');
     expect(steps).toHaveLength(2);
-    expect((steps[1]?.data as { tokens?: unknown })?.tokens).toEqual({
-      input: 0,
+    expect((steps[1]?.data as { tokens?: unknown; native?: unknown })?.tokens).toEqual({
+      input: 337_161,
       output: 0,
       reasoning: 0,
       cache: { read: 0, write: 0 },
     });
+    expect((steps[1]?.data as { native?: unknown })?.native).toEqual({
+      acp: {
+        turnTokens: {
+          input: 0,
+          output: 0,
+          reasoning: 0,
+          cache: { read: 0, write: 0 },
+        },
+      },
+    });
   });
 
-  it('suppresses context-as-billing fallback on Turn 1 when interrupted after a mid-turn usage_update', () => {
+  it('keeps context meter on Turn 1 when interrupted after a mid-turn usage_update while zeroing native.acp.turnTokens', () => {
     const { translator, record, events } = harness();
 
     translator.beginTurn(record);
@@ -1477,10 +1571,20 @@ describe('prompt usage accounting', () => {
 
     const step = events.find((e) => e.type === 'session.step.ended');
     expect((step?.data as { tokens?: unknown })?.tokens).toEqual({
-      input: 0,
+      input: 337_161,
       output: 0,
       reasoning: 0,
       cache: { read: 0, write: 0 },
+    });
+    expect((step?.data as { native?: unknown })?.native).toEqual({
+      acp: {
+        turnTokens: {
+          input: 0,
+          output: 0,
+          reasoning: 0,
+          cache: { read: 0, write: 0 },
+        },
+      },
     });
   });
 
@@ -1520,18 +1624,21 @@ describe('prompt usage accounting', () => {
       cache: { read: 0, write: 0 },
     });
     expect((steps[0]?.data as { cost?: number })?.cost).toBe(0.05);
+    expect((steps[0]?.data as { native?: unknown })?.native).toBeUndefined();
     expect((steps[1]?.data as { tokens?: unknown })?.tokens).toEqual({
       input: 17_802,
       output: 0,
       reasoning: 0,
       cache: { read: 0, write: 0 },
     });
+    expect((steps[1]?.data as { native?: unknown })?.native).toBeUndefined();
     expect((steps[2]?.data as { tokens?: unknown })?.tokens).toEqual({
       input: 17_802,
       output: 0,
       reasoning: 0,
       cache: { read: 0, write: 0 },
     });
+    expect((steps[2]?.data as { native?: unknown })?.native).toBeUndefined();
   });
 
   it('does not lock context dialect on an errored Turn 1 and upgrades to prompt dialect once PromptResponse.usage arrives', () => {
@@ -1576,23 +1683,44 @@ describe('prompt usage accounting', () => {
 
     const steps = events.filter((e) => e.type === 'session.step.ended');
     expect(steps).toHaveLength(3);
-    expect((steps[0]?.data as { tokens?: unknown })?.tokens).toEqual({
-      input: 0,
+    expect((steps[0]?.data as { tokens?: unknown; native?: unknown })?.tokens).toEqual({
+      input: 125_000,
       output: 0,
       reasoning: 0,
       cache: { read: 0, write: 0 },
     });
-    expect((steps[1]?.data as { tokens?: unknown })?.tokens).toEqual({
+    expect((steps[0]?.data as { native?: unknown })?.native).toEqual({
+      acp: {
+        turnTokens: {
+          input: 0,
+          output: 0,
+          reasoning: 0,
+          cache: { read: 0, write: 0 },
+        },
+      },
+    });
+    expect((steps[1]?.data as { tokens?: unknown; native?: unknown })?.tokens).toEqual({
       input: 1_000,
       output: 50,
       reasoning: 5,
       cache: { read: 200, write: 0 },
     });
-    expect((steps[2]?.data as { tokens?: unknown })?.tokens).toEqual({
-      input: 0,
+    expect((steps[1]?.data as { native?: unknown })?.native).toBeUndefined();
+    expect((steps[2]?.data as { tokens?: unknown; native?: unknown })?.tokens).toEqual({
+      input: 130_000,
       output: 0,
       reasoning: 0,
       cache: { read: 0, write: 0 },
+    });
+    expect((steps[2]?.data as { native?: unknown })?.native).toEqual({
+      acp: {
+        turnTokens: {
+          input: 0,
+          output: 0,
+          reasoning: 0,
+          cache: { read: 0, write: 0 },
+        },
+      },
     });
   });
 
@@ -1625,22 +1753,32 @@ describe('prompt usage accounting', () => {
 
     const firstSteps = first.events.filter((e) => e.type === 'session.step.ended');
     expect(firstSteps).toHaveLength(2);
-    expect((firstSteps[0]?.data as { tokens?: unknown })?.tokens).toEqual({
-      input: 0,
+    expect((firstSteps[0]?.data as { tokens?: unknown; native?: unknown })?.tokens).toEqual({
+      input: 50_000,
       output: 0,
       reasoning: 0,
       cache: { read: 0, write: 0 },
     });
-    expect((firstSteps[1]?.data as { tokens?: unknown })?.tokens).toEqual({
-      input: 0,
+    expect((firstSteps[0]?.data as { native?: unknown })?.native).toEqual({
+      acp: {
+        turnTokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      },
+    });
+    expect((firstSteps[1]?.data as { tokens?: unknown; native?: unknown })?.tokens).toEqual({
+      input: 60_000,
       output: 0,
       reasoning: 0,
       cache: { read: 0, write: 0 },
+    });
+    expect((firstSteps[1]?.data as { native?: unknown })?.native).toEqual({
+      acp: {
+        turnTokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      },
     });
 
     // Case 2: Turn 1 interrupted after usage_update leaves lastContextTokens populated;
     // Turn 2 settling cleanly with NO usage_update in Turn 2 must NOT learn 'context'
-    // or replay Turn 1's stale snapshot.
+    // or replay Turn 1's stale snapshot as billing tokens (native.acp.turnTokens stays zero).
     const second = harness();
     second.translator.beginTurn(second.record);
     second.translator.apply(second.record, {
@@ -1663,12 +1801,18 @@ describe('prompt usage accounting', () => {
 
     const secondSteps = second.events.filter((e) => e.type === 'session.step.ended');
     expect(secondSteps).toHaveLength(3);
-    for (const step of secondSteps) {
+    const expectedContext = [90_000, 90_000, 95_000];
+    for (const [idx, step] of secondSteps.entries()) {
       expect((step.data as { tokens?: unknown })?.tokens).toEqual({
-        input: 0,
+        input: expectedContext[idx],
         output: 0,
         reasoning: 0,
         cache: { read: 0, write: 0 },
+      });
+      expect((step.data as { native?: unknown })?.native).toEqual({
+        acp: {
+          turnTokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        },
       });
     }
   });

@@ -267,33 +267,31 @@ no capability is claimed, and the field is optional — an agent that stops send
 loses the meter, not the session. It is recorded here rather than treated as a
 stable-protocol guarantee.
 
-**Deliberate tradeoff (no bridge usage ledger):** `PromptResponse.usage` is forwarded
-unfiltered on `session.step.ended` (per-turn) and accumulated into `record.session.tokens`
-on `session.usage.updated` / `GET /api/session/:id`, even when a multi-step agentic turn's
-sum exceeds the model's context window `size`. Because the bridge deliberately keeps no
-separate persistent usage ledger (`sessions.json` only), dropping `total > size` turns
-would silently erase the heaviest turns from TUI usage plugins (such as `opencode-cache-hit`
-and its Timeline logs). The explicit tradeoff is that the TUI's built-in sidebar context
-meter (which reads `session.step.ended.tokens`) may temporarily show `>100%` after a heavy
-multi-step turn until the next smaller turn settles.
-
-**Context occupancy vs. per-turn billing:** Mid-turn `usage_update` snapshots
-(`lastContextTokens`) and per-turn `PromptResponse.usage` (`turnPromptTokens`, cleared at
-each turn boundary) are tracked separately alongside an in-memory per-session `usageDialect`
+**Context occupancy vs. per-turn billing (`Session.Message.Native`):** `PromptResponse.usage`
+is always accumulated unfiltered into `record.session.tokens` on `session.usage.updated` /
+`GET /api/session/:id`, even when a multi-step agentic turn's sum exceeds the model's context
+window `size`. On `session.step.ended`, mid-turn `usage_update` snapshots (`lastContextTokens`)
+and per-turn `PromptResponse.usage` (`turnPromptTokens`, cleared at each turn boundary) are
+tracked separately alongside an in-memory per-session `usageDialect`
 (`'prompt' | 'context' | undefined`, scoped to the bridge/translator lifetime):
-- `recordPromptUsage` marks the session `'prompt'` whenever numeric `PromptResponse.usage`
-  fields arrive (even all zeros); any later turn settling without `PromptResponse.usage`
-  (cancelled or omitted) emits zeroed tokens on `session.step.ended`.
-- A non-error, non-interrupted turn that receives a valid `usage_update` in that turn
-  without `PromptResponse.usage` marks the session `'context'`, so subsequent turns —
-  including interrupted turns — keep falling back to `lastContextTokens` to preserve the
-  TUI sidebar/footer context meter.
-- While `usageDialect` is still unknown (the first turn per bridge lifetime — including
-  after a restart or resume — before any usage-bearing turn settles cleanly), an interrupted
-  turn suppresses fallback and emits zeroed tokens to prevent a cancelled first turn on
-  dual-reporting agents from leaking context occupancy as uncached billing input (explicit
-  tradeoff: on a pure `usage_update` agent, cancelling the first turn after start/resume
-  before any turn completes emits zeroed tokens for that aborted turn).
+- **Dual-reporting turn** (`PromptResponse.usage` present and `lastContextTokens` available,
+  either updated this turn or needed because `PromptResponse.usage` total exceeds `size`):
+  `session.step.ended.tokens` carries `lastContextTokens` (so OpenCode's built-in `Context`
+  meter stays `<=100%`), and `session.step.ended.native.acp.turnTokens` (OpenCode v2's
+  official `Session.Message.Native` field) carries the full per-turn `PromptResponse.usage`
+  for usage plugins such as `opencode-cache-hit`.
+- **Pure `PromptResponse.usage` session** (no `usage_update` seen): `session.step.ended.tokens`
+  carries `PromptResponse.usage` directly with no `native` override.
+- **Pure `usage_update` (`'context'`) session** (a non-error, non-interrupted turn received a
+  valid `usage_update` without `PromptResponse.usage`): subsequent turns — including interrupted
+  turns — emit `lastContextTokens` on `session.step.ended.tokens` with no `native` override.
+- **`'prompt'` or unknown-dialect turn settling without `PromptResponse.usage`** (cancelled or
+  omitted, including a cancelled first turn after start/resume before dialect is known): if
+  `lastContextTokens` exists, `session.step.ended.tokens` preserves `lastContextTokens` so the
+  built-in `Context` meter does not blank out, while `session.step.ended.native.acp.turnTokens`
+  is explicitly zeroed so usage plugins never leak context occupancy as uncached billing input.
+  When no `lastContextTokens` exists, `session.step.ended.tokens` is zeroed with no `native`
+  override.
 
 ## 5. What you lose when an agent lacks something
 

@@ -220,7 +220,7 @@ describe('an agent that reports usage only in the prompt result', () => {
     });
   });
 
-  it('emits zeroed step tokens when a turn with a mid-turn usage_update is cancelled without PromptResponse.usage, then resumes accumulating', async () => {
+  it('preserves context tokens and zeroes native.acp.turnTokens when a turn with a mid-turn usage_update is cancelled without PromptResponse.usage, then resumes accumulating', async () => {
     const url = await start('rich-turn', {
       FAKE_ACP_USAGE: '1',
       FAKE_ACP_HOLD_ON: 'HOLD_ME',
@@ -250,10 +250,20 @@ describe('an agent that reports usage only in the prompt result', () => {
     expect(events2.some((event) => event.type === 'session.execution.interrupted')).toBe(true);
     const step2 = events2.find((event) => event.type === 'session.step.ended')!;
     expect(step2['data']['tokens']).toEqual({
-      input: 0,
+      input: 337_161,
       output: 0,
       reasoning: 0,
       cache: { read: 0, write: 0 },
+    });
+    expect(step2['data']['native']).toEqual({
+      acp: {
+        turnTokens: {
+          input: 0,
+          output: 0,
+          reasoning: 0,
+          cache: { read: 0, write: 0 },
+        },
+      },
     });
 
     // Cumulative session tokens stay at Turn 1's totals.
@@ -276,6 +286,7 @@ describe('an agent that reports usage only in the prompt result', () => {
       reasoning: 7,
       cache: { read: 890, write: 12 },
     });
+    expect(step3['data']['native']).toBeUndefined();
     const afterTurn3 = (await (await fetch(`${url}/api/session/${session}`)).json()) as {
       data?: { tokens?: Record<string, unknown> };
     };
