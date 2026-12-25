@@ -725,14 +725,13 @@ describe('LocalSubagentTap', () => {
     await waitFor(() => internals.pollTimer === null);
   });
 
-  it('tails updates and wakes completed children via fs.watch without relying on polling, and discovers delayed transcripts', async () => {
+  it('tails updates and wakes completed children via fs.watch without relying on polling', async () => {
     const appDataDir = makeTempDir();
     const brainDir = join(appDataDir, 'brain');
     mkdirSync(brainDir, { recursive: true });
 
     const parentUuid = '6961abad-30e0-4a1f-b31d-e64899504b81';
     const childUuid = '55555555-6666-4777-8888-999999999999';
-    const delayedUuid = '66666666-7777-4888-8999-aaaaaaaaaaaa';
 
     // Huge pollIntervalMs (60s) proves fs.watch drives discovery, tailing, and wakeup.
     const events: ChildSessionEvent[] = [];
@@ -786,16 +785,24 @@ describe('LocalSubagentTap', () => {
           .length >= 2,
       2000,
     );
+  });
 
-    // Delayed transcript: recent dir created before .system_generated/logs/transcript.jsonl appears.
-    const delayedEvents: ChildSessionEvent[] = [];
-    const delayedTap = new LocalSubagentTap({
+  it('discovers a child whose transcript.jsonl appears after its brain/<uuid> dir is created', async () => {
+    const appDataDir = makeTempDir();
+    const brainDir = join(appDataDir, 'brain');
+    mkdirSync(brainDir, { recursive: true });
+
+    const parentUuid = '6961abad-30e0-4a1f-b31d-e64899504b81';
+    const delayedUuid = '66666666-7777-4888-8999-aaaaaaaaaaaa';
+
+    const events: ChildSessionEvent[] = [];
+    const tap = new LocalSubagentTap({
       appDataDir,
       pollIntervalMs: 25,
-      onChildEvent: (_root, event) => delayedEvents.push(event),
+      onChildEvent: (_root, event) => events.push(event),
     });
-    taps.push(delayedTap);
-    delayedTap.registerParent(parentUuid);
+    taps.push(tap);
+    tap.registerParent(parentUuid);
 
     mkdirSync(join(brainDir, delayedUuid), { recursive: true });
     await new Promise((resolve) => setTimeout(resolve, 60));
@@ -809,7 +816,7 @@ describe('LocalSubagentTap', () => {
         content: `<SYSTEM_MESSAGE>\n[Message] sender=${parentUuid} priority=MESSAGE_PRIORITY_HIGH content=Delayed arrival\n</SYSTEM_MESSAGE>`,
       }) + '\n',
     );
-    await waitFor(() => delayedEvents.some((e) => e.childSessionId === delayedUuid && e.status === 'running'), 2000);
+    await waitFor(() => events.some((e) => e.childSessionId === delayedUuid && e.status === 'running'), 2000);
   });
 });
 

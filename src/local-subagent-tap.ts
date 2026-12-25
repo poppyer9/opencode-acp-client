@@ -335,12 +335,16 @@ export class LocalSubagentTap {
     this.syncPollTimer();
   }
 
+  private needsChildPolling(child: TappedChild): boolean {
+    return child.status === 'running' || !child.watcher;
+  }
+
   private needsPollTimer(): boolean {
     if (this.closed || this.ownedParents.size === 0) return false;
     if (!this.watchingBrainDir) return true;
     if (this.pendingDirs.size > 0) return true;
     for (const child of this.tapped.values()) {
-      if (child.status === 'running' || !child.watcher) return true;
+      if (this.needsChildPolling(child)) return true;
     }
     return false;
   }
@@ -396,11 +400,14 @@ export class LocalSubagentTap {
     child.watcher = null;
     if (this.closed) return;
     try {
-      const watcher = watch(child.filePath, () => {
-        if (!this.closed) {
-          this.dirtyChildren.add(child.childUuid);
-          this.triggerScan();
+      const watcher = watch(child.filePath, (eventType) => {
+        if (this.closed) return;
+        if (eventType === 'rename' && child.watcher === watcher) {
+          this.attachChildWatcher(child);
+          this.syncPollTimer();
         }
+        this.dirtyChildren.add(child.childUuid);
+        this.triggerScan();
       });
       watcher.on('error', () => {
         watcher.close();
@@ -458,7 +465,7 @@ export class LocalSubagentTap {
         }
         this.dirtyChildren.clear();
         for (const child of this.tapped.values()) {
-          if (child.status === 'running' || !child.watcher) {
+          if (this.needsChildPolling(child)) {
             childrenToTail.add(child);
           }
         }
@@ -473,8 +480,25 @@ export class LocalSubagentTap {
     }
   }
 
+  private markStaleDir(uuid: string): void {
+    this.pendingDirs.delete(uuid);
+    this.hintedChildDirs.delete(uuid);
+    this.ignoredStaleDirs.add(uuid);
+  }
+
+  private trackPendingDir(uuid: string): void {
+    const now = Date.now();
+    const firstSeen = this.pendingDirs.get(uuid) ?? now;
+    if (now - firstSeen >= PENDING_DIR_TTL_MS) {
+      this.markStaleDir(uuid);
+      return;
+    }
+    this.pendingDirs.set(uuid, firstSeen);
+  }
+
   private async inspectCandidate(uuid: string): Promise<CandidateFile | undefined> {
     const filePath = join(this.brainDir, uuid, '.system_generated', 'logs', 'transcript.jsonl');
+    const isHinted = this.hintedChildDirs.has(uuid);
     let fileStat;
     try {
       fileStat = await stat(filePath);
@@ -486,24 +510,15 @@ export class LocalSubagentTap {
         this.pendingDirs.delete(uuid);
         return undefined;
       }
-      if (dirStat.mtimeMs < this.minMtimeMs && !this.hintedChildDirs.has(uuid)) {
-        this.pendingDirs.delete(uuid);
-        this.ignoredStaleDirs.add(uuid);
+      if (dirStat.mtimeMs < this.minMtimeMs && !isHinted) {
+        this.markStaleDir(uuid);
         return undefined;
       }
-      const now = Date.now();
-      const firstSeen = this.pendingDirs.get(uuid) ?? now;
-      if (!this.hintedChildDirs.has(uuid) && now - firstSeen >= PENDING_DIR_TTL_MS) {
-        this.pendingDirs.delete(uuid);
-        this.ignoredStaleDirs.add(uuid);
-        return undefined;
-      }
-      this.pendingDirs.set(uuid, firstSeen);
+      this.trackPendingDir(uuid);
       return undefined;
     }
-    if (fileStat.mtimeMs < this.minMtimeMs && !this.hintedChildDirs.has(uuid)) {
-      this.pendingDirs.delete(uuid);
-      this.ignoredStaleDirs.add(uuid);
+    if (fileStat.mtimeMs < this.minMtimeMs && !isHinted) {
+      this.markStaleDir(uuid);
       return undefined;
     }
 
@@ -513,8 +528,8 @@ export class LocalSubagentTap {
       if (remainingBytes <= 0) break;
       const next = await readHeaderLine(filePath, offset, remainingBytes);
       if (next.status === 'incomplete') {
-        if (!this.pendingDirs.has(uuid)) this.pendingDirs.set(uuid, Date.now());
-        return undefined; // Wait until the line finishes writing.
+        this.trackPendingDir(uuid);
+        return undefined; // Wait until the line finishes writing (bounded by PENDING_DIR_TTL_MS).
       }
       if (next.status === 'non_system') break;
 
