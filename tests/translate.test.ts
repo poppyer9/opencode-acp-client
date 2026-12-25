@@ -1191,6 +1191,63 @@ describe('prompt usage accounting', () => {
         },
       },
     });
+    const storedMessage = record.messages.find((m) => m.id === (step?.data as { assistantMessageID?: string })?.assistantMessageID);
+    expect(storedMessage?.tokens).toEqual(data?.tokens);
+    expect(storedMessage?.native).toEqual(data?.native);
+    expect(storedMessage?.cost).toBe(0);
+    // Stored message must not alias the translator's internal snapshots (including nested cache).
+    if (storedMessage?.tokens) {
+      storedMessage.tokens.input = 0;
+      storedMessage.tokens.cache.read = 999;
+    }
+    if (storedMessage?.native) {
+      storedMessage.native.acp.turnTokens.cache.read = 999;
+    }
+    expect(data?.tokens).toEqual({
+      input: 180_000,
+      output: 0,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
+    });
+    expect(data?.native).toEqual({
+      acp: {
+        turnTokens: {
+          input: 120_000,
+          output: 5_601,
+          reasoning: 0,
+          cache: { read: 1_700_000, write: 0 },
+        },
+      },
+    });
+  });
+
+  it('omits stored cost/tokens/native on errored turns and omits native on pure prompt-dialect turns', () => {
+    const errH = harness();
+    errH.translator.beginTurn(errH.record);
+    errH.translator.endTurn(errH.record, { error: 'boom' });
+    const errMsg = errH.record.messages.find((m) => m.role === 'assistant');
+    expect(errMsg).not.toHaveProperty('cost');
+    expect(errMsg).not.toHaveProperty('tokens');
+    expect(errMsg).not.toHaveProperty('native');
+
+    const promptH = harness();
+    promptH.translator.beginTurn(promptH.record);
+    promptH.translator.recordPromptUsage(promptH.record, {
+      inputTokens: 100,
+      outputTokens: 20,
+      thoughtTokens: 0,
+      cachedReadTokens: 50,
+      cachedWriteTokens: 0,
+    });
+    promptH.translator.endTurn(promptH.record);
+    const promptMsg = promptH.record.messages.find((m) => m.role === 'assistant');
+    expect(promptMsg?.tokens).toEqual({
+      input: 100,
+      output: 20,
+      reasoning: 0,
+      cache: { read: 50, write: 0 },
+    });
+    expect(promptMsg).not.toHaveProperty('native');
   });
 
   it('falls back to previous valid lastContextTokens on session.step.ended when a later turn omits usage_update or exceeds size and PromptResponse.usage total exceeds size', () => {

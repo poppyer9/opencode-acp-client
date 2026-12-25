@@ -247,4 +247,46 @@ describe('projectMessage', () => {
       state: { status: 'completed', input: { path: '/repo/src/a.ts' }, metadata: { files } },
     });
   });
+
+  it('forwards cost, tokens, and native.acp.turnTokens on assistant messages without aliasing stored objects', () => {
+    const tokens = { input: 180_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } };
+    const native = {
+      acp: {
+        turnTokens: { input: 120_000, output: 5_601, reasoning: 0, cache: { read: 1_700_000, write: 0 } },
+      },
+    };
+    const plain = projectMessage(message('assistant'), [text('hi')], context);
+    expect(plain).not.toHaveProperty('cost');
+    expect(plain).not.toHaveProperty('tokens');
+    expect(plain).not.toHaveProperty('native');
+
+    const stored = message('assistant', { cost: 0.42, tokens, native });
+    const projected = projectMessage(stored, [text('hi')], context);
+    expect(projected.cost).toBe(0.42);
+    expect(projected.tokens).toEqual(tokens);
+    expect(projected.native).toEqual(native);
+
+    projected.tokens!.cache.read = 999;
+    projected.native!.acp.turnTokens.cache.read = 999;
+    expect(stored.tokens!.cache.read).toBe(0);
+    expect(stored.native!.acp.turnTokens.cache.read).toBe(1_700_000);
+
+    // Non-assistant rows must omit usage fields even if present on input.
+    const user = projectMessage(message('user', { cost: 1, tokens, native }), [text('q')], context);
+    const system = projectMessage(
+      message('assistant', { notice: { text: 'notice' }, cost: 1, tokens, native }),
+      [],
+      context,
+    );
+    const shell = projectMessage(
+      message('assistant', { shell: { shellID: 'sh_1', command: 'ls', status: 'exited' }, cost: 1, tokens, native }),
+      [],
+      context,
+    );
+    for (const row of [user, system, shell]) {
+      expect(row).not.toHaveProperty('cost');
+      expect(row).not.toHaveProperty('tokens');
+      expect(row).not.toHaveProperty('native');
+    }
+  });
 });
