@@ -672,6 +672,145 @@ describe('LocalSubagentTap', () => {
       ),
     ).toBe(true);
   });
+
+  it('caches stale UUID dirs without transcript.jsonl and stops polling once idle', async () => {
+    const appDataDir = makeTempDir();
+    const parentUuid = '6961abad-30e0-4a1f-b31d-e64899504b81';
+    const staleEmptyUuid = '33333333-4444-4555-8666-777777777777';
+    const childUuid = '44444444-5555-4666-8777-888888888888';
+
+    const staleDir = join(appDataDir, 'brain', staleEmptyUuid);
+    mkdirSync(staleDir, { recursive: true });
+    const oldTime = new Date(Date.now() - 60_000);
+    utimesSync(staleDir, oldTime, oldTime);
+
+    const childFile = transcriptPath(appDataDir, childUuid);
+    writeFileSync(
+      childFile,
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] sender=${parentUuid} priority=MESSAGE_PRIORITY_HIGH content=Quick job\n</SYSTEM_MESSAGE>`,
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'All done.',
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const events: ChildSessionEvent[] = [];
+    const tap = new LocalSubagentTap({
+      appDataDir,
+      pollIntervalMs: 25,
+      minMtimeMs: Date.now() - 5_000,
+      onChildEvent: (_root, event) => events.push(event),
+    });
+    taps.push(tap);
+    tap.registerParent(parentUuid);
+
+    await waitFor(() => events.some((e) => e.childSessionId === childUuid && e.status === 'completed'));
+
+    const internals = tap as unknown as {
+      ignoredStaleDirs: Set<string>;
+      pollTimer: ReturnType<typeof setInterval> | null;
+    };
+    expect(internals.ignoredStaleDirs.has(staleEmptyUuid)).toBe(true);
+    await waitFor(() => internals.pollTimer === null);
+  });
+
+  it('tails updates and wakes completed children via fs.watch without relying on polling, and discovers delayed transcripts', async () => {
+    const appDataDir = makeTempDir();
+    const brainDir = join(appDataDir, 'brain');
+    mkdirSync(brainDir, { recursive: true });
+
+    const parentUuid = '6961abad-30e0-4a1f-b31d-e64899504b81';
+    const childUuid = '55555555-6666-4777-8888-999999999999';
+    const delayedUuid = '66666666-7777-4888-8999-aaaaaaaaaaaa';
+
+    // Huge pollIntervalMs (60s) proves fs.watch drives discovery, tailing, and wakeup.
+    const events: ChildSessionEvent[] = [];
+    const tap = new LocalSubagentTap({
+      appDataDir,
+      pollIntervalMs: 60_000,
+      onChildEvent: (_root, event) => events.push(event),
+    });
+    taps.push(tap);
+    tap.registerParent(parentUuid);
+
+    const childFile = transcriptPath(appDataDir, childUuid);
+    writeFileSync(
+      childFile,
+      JSON.stringify({
+        step_index: 0,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: `<SYSTEM_MESSAGE>\n[Message] sender=${parentUuid} priority=MESSAGE_PRIORITY_HIGH content=Watch me\n</SYSTEM_MESSAGE>`,
+      }) + '\n',
+    );
+    await waitFor(() => events.some((e) => e.childSessionId === childUuid && e.status === 'running'), 2000);
+
+    appendFileSync(
+      childFile,
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: 'First turn done.',
+      }) + '\n',
+    );
+    await waitFor(() => events.some((e) => e.childSessionId === childUuid && e.status === 'completed'), 2000);
+
+    // Wake up completed child via appendFileSync while pollIntervalMs is 60s.
+    appendFileSync(
+      childFile,
+      JSON.stringify({
+        step_index: 2,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: `<SYSTEM_MESSAGE>\n[Message] sender=${parentUuid} priority=MESSAGE_PRIORITY_HIGH content=Wake via inotify\n</SYSTEM_MESSAGE>`,
+      }) + '\n',
+    );
+    await waitFor(
+      () =>
+        events.filter((e) => e.childSessionId === childUuid && e.type === 'status' && e.status === 'running')
+          .length >= 2,
+      2000,
+    );
+
+    // Delayed transcript: recent dir created before .system_generated/logs/transcript.jsonl appears.
+    const delayedEvents: ChildSessionEvent[] = [];
+    const delayedTap = new LocalSubagentTap({
+      appDataDir,
+      pollIntervalMs: 25,
+      onChildEvent: (_root, event) => delayedEvents.push(event),
+    });
+    taps.push(delayedTap);
+    delayedTap.registerParent(parentUuid);
+
+    mkdirSync(join(brainDir, delayedUuid), { recursive: true });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    writeFileSync(
+      transcriptPath(appDataDir, delayedUuid),
+      JSON.stringify({
+        step_index: 0,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: `<SYSTEM_MESSAGE>\n[Message] sender=${parentUuid} priority=MESSAGE_PRIORITY_HIGH content=Delayed arrival\n</SYSTEM_MESSAGE>`,
+      }) + '\n',
+    );
+    await waitFor(() => delayedEvents.some((e) => e.childSessionId === delayedUuid && e.status === 'running'), 2000);
+  });
 });
 
 describe('BridgeServer + LocalSubagentTap integration', () => {

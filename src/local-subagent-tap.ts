@@ -21,6 +21,7 @@ import { StringDecoder } from 'node:string_decoder';
 import type { ChildSessionEvent } from './subagent-sessions.js';
 
 const DEFAULT_POLL_INTERVAL_MS = 200;
+const PENDING_DIR_TTL_MS = 60_000;
 const READ_CHUNK_BYTES = 64 * 1024;
 const SYSTEM_HEADER_PEEK_BYTES = 64 * 1024;
 const MAX_SYSTEM_HEADER_BYTES = 2 * 1024 * 1024;
@@ -75,6 +76,7 @@ interface TappedChild {
   partialLine: string;
   pendingTools: PendingTool[];
   status: 'running' | 'completed' | 'failed' | 'interrupted';
+  watcher: FSWatcher | null;
 }
 
 interface CandidateFile {
@@ -236,8 +238,11 @@ export class LocalSubagentTap {
   private readonly ignoredStaleDirs = new Set<string>();
   private readonly hintedChildDirs = new Set<string>();
   private readonly cachedForeignSenders = new Map<string, string>();
+  private readonly pendingDirs = new Map<string, number>();
+  private readonly dirtyChildren = new Set<string>();
   private watcher: FSWatcher | null = null;
   private watchingBrainDir = false;
+  private discoveryDirty = true;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private scanning = false;
   private rescanRequested = false;
@@ -266,8 +271,10 @@ export class LocalSubagentTap {
       this.hintedChildDirs.add(validHint);
       this.ignoredStaleDirs.delete(validHint);
       this.cachedForeignSenders.delete(validHint);
+      this.pendingDirs.delete(validHint);
     }
     if (!isNewParent && !validHint) return;
+    this.discoveryDirty = true;
     this.ensureWatching();
     this.triggerScan();
   }
@@ -276,11 +283,16 @@ export class LocalSubagentTap {
     this.ownedParents.delete(acpSessionId);
     for (const [childUuid, child] of this.tapped) {
       if (child.rootUuid === acpSessionId) {
+        child.watcher?.close();
+        child.watcher = null;
+        this.dirtyChildren.delete(childUuid);
         this.tapped.delete(childUuid);
       }
     }
     if (this.ownedParents.size === 0) {
       this.stopWatching();
+    } else {
+      this.syncPollTimer();
     }
   }
 
@@ -303,21 +315,46 @@ export class LocalSubagentTap {
     this.closed = true;
     this.rescanRequested = false;
     this.stopWatching();
+    for (const child of this.tapped.values()) {
+      child.watcher?.close();
+      child.watcher = null;
+    }
     this.ownedParents.clear();
     this.tapped.clear();
     this.ignoredNonSystemDirs.clear();
     this.ignoredStaleDirs.clear();
     this.hintedChildDirs.clear();
     this.cachedForeignSenders.clear();
+    this.pendingDirs.clear();
+    this.dirtyChildren.clear();
   }
 
   private ensureWatching(): void {
     if (this.closed || this.ownedParents.size === 0) return;
-    if (!this.pollTimer) {
-      this.pollTimer = setInterval(() => this.triggerScan(), this.pollIntervalMs);
-      this.pollTimer.unref?.();
-    }
     this.refreshFsWatcher();
+    this.syncPollTimer();
+  }
+
+  private needsPollTimer(): boolean {
+    if (this.closed || this.ownedParents.size === 0) return false;
+    if (!this.watchingBrainDir) return true;
+    if (this.pendingDirs.size > 0) return true;
+    for (const child of this.tapped.values()) {
+      if (child.status === 'running' || !child.watcher) return true;
+    }
+    return false;
+  }
+
+  private syncPollTimer(): void {
+    if (this.needsPollTimer()) {
+      if (!this.pollTimer) {
+        this.pollTimer = setInterval(() => this.triggerScan(), this.pollIntervalMs);
+        this.pollTimer.unref?.();
+      }
+    } else if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
   }
 
   private refreshFsWatcher(): void {
@@ -335,18 +372,46 @@ export class LocalSubagentTap {
           if (!this.watchingBrainDir && existsSync(this.brainDir)) {
             this.refreshFsWatcher();
           }
+          this.discoveryDirty = true;
           this.triggerScan();
         }
       });
       this.watchingBrainDir = isBrain;
+      if (isBrain) this.discoveryDirty = true;
       this.watcher.on('error', () => {
         this.watcher?.close();
         this.watcher = null;
         this.watchingBrainDir = false;
+        this.discoveryDirty = true;
+        this.syncPollTimer();
       });
     } catch {
       this.watcher = null;
       this.watchingBrainDir = false;
+    }
+  }
+
+  private attachChildWatcher(child: TappedChild): void {
+    child.watcher?.close();
+    child.watcher = null;
+    if (this.closed) return;
+    try {
+      const watcher = watch(child.filePath, () => {
+        if (!this.closed) {
+          this.dirtyChildren.add(child.childUuid);
+          this.triggerScan();
+        }
+      });
+      watcher.on('error', () => {
+        watcher.close();
+        if (child.watcher === watcher) {
+          child.watcher = null;
+          this.syncPollTimer();
+        }
+      });
+      child.watcher = watcher;
+    } catch {
+      child.watcher = null;
     }
   }
 
@@ -378,15 +443,33 @@ export class LocalSubagentTap {
       do {
         this.rescanRequested = false;
         this.refreshFsWatcher();
-        await this.discoverNewChildren();
+        if (this.discoveryDirty || !this.watchingBrainDir) {
+          this.discoveryDirty = false;
+          await this.discoverNewChildren();
+        } else if (this.pendingDirs.size > 0) {
+          await this.discoverNewChildren([...this.pendingDirs.keys()]);
+        }
         if (this.closed) return;
-        for (const child of [...this.tapped.values()]) {
+
+        const childrenToTail = new Set<TappedChild>();
+        for (const uuid of this.dirtyChildren) {
+          const child = this.tapped.get(uuid);
+          if (child) childrenToTail.add(child);
+        }
+        this.dirtyChildren.clear();
+        for (const child of this.tapped.values()) {
+          if (child.status === 'running' || !child.watcher) {
+            childrenToTail.add(child);
+          }
+        }
+        for (const child of childrenToTail) {
           if (this.closed) return;
           await this.tailChild(child);
         }
       } while (this.rescanRequested && !this.closed && this.ownedParents.size > 0);
     } finally {
       this.scanning = false;
+      this.syncPollTimer();
     }
   }
 
@@ -396,9 +479,30 @@ export class LocalSubagentTap {
     try {
       fileStat = await stat(filePath);
     } catch {
+      let dirStat;
+      try {
+        dirStat = await stat(join(this.brainDir, uuid));
+      } catch {
+        this.pendingDirs.delete(uuid);
+        return undefined;
+      }
+      if (dirStat.mtimeMs < this.minMtimeMs && !this.hintedChildDirs.has(uuid)) {
+        this.pendingDirs.delete(uuid);
+        this.ignoredStaleDirs.add(uuid);
+        return undefined;
+      }
+      const now = Date.now();
+      const firstSeen = this.pendingDirs.get(uuid) ?? now;
+      if (!this.hintedChildDirs.has(uuid) && now - firstSeen >= PENDING_DIR_TTL_MS) {
+        this.pendingDirs.delete(uuid);
+        this.ignoredStaleDirs.add(uuid);
+        return undefined;
+      }
+      this.pendingDirs.set(uuid, firstSeen);
       return undefined;
     }
     if (fileStat.mtimeMs < this.minMtimeMs && !this.hintedChildDirs.has(uuid)) {
+      this.pendingDirs.delete(uuid);
       this.ignoredStaleDirs.add(uuid);
       return undefined;
     }
@@ -408,7 +512,10 @@ export class LocalSubagentTap {
       const remainingBytes = MAX_SYSTEM_HEADER_BYTES - offset;
       if (remainingBytes <= 0) break;
       const next = await readHeaderLine(filePath, offset, remainingBytes);
-      if (next.status === 'incomplete') return undefined; // Wait until the line finishes writing.
+      if (next.status === 'incomplete') {
+        if (!this.pendingDirs.has(uuid)) this.pendingDirs.set(uuid, Date.now());
+        return undefined; // Wait until the line finishes writing.
+      }
       if (next.status === 'non_system') break;
 
       let header: TranscriptLine;
@@ -420,6 +527,7 @@ export class LocalSubagentTap {
       if (header.type !== 'SYSTEM_MESSAGE') break;
       const parsed = parseSystemMessage(header.content);
       if (parsed.sender) {
+        this.pendingDirs.delete(uuid);
         return {
           uuid,
           filePath,
@@ -431,16 +539,21 @@ export class LocalSubagentTap {
       offset = next.nextOffset;
     }
 
+    this.pendingDirs.delete(uuid);
     this.ignoredNonSystemDirs.add(uuid);
     return undefined;
   }
 
-  private async discoverNewChildren(): Promise<void> {
+  private async discoverNewChildren(subset?: string[]): Promise<void> {
     let entries: string[];
-    try {
-      entries = await readdir(this.brainDir);
-    } catch {
-      return;
+    if (subset) {
+      entries = subset;
+    } else {
+      try {
+        entries = await readdir(this.brainDir);
+      } catch {
+        return;
+      }
     }
     if (this.closed) return;
 
@@ -487,8 +600,10 @@ export class LocalSubagentTap {
           partialLine: '',
           pendingTools: [],
           status: 'running',
+          watcher: null,
         };
         this.tapped.set(candidate.uuid, child);
+        this.attachChildWatcher(child);
         this.onLog(
           `[bridge] local tap attached child=${candidate.uuid} parent=${candidate.senderUuid} root=${lineage.rootUuid} depth=${lineage.depth}`,
         );
