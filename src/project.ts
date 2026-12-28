@@ -21,8 +21,10 @@
  */
 
 import {
+  cloneMessageNative,
   cloneTokenUsage,
   type Message,
+  type MessageNative,
   type Part,
   type TokenUsageInfo,
   type ToolPart,
@@ -54,6 +56,7 @@ export interface ProjectedMessage {
   content?: Array<Record<string, unknown>>;
   cost?: number;
   tokens?: TokenUsageInfo;
+  native?: MessageNative;
   error?: { type: string; message: string };
   /** The bridge's raw parts, kept for our own readers. */
   parts: Part[];
@@ -276,6 +279,7 @@ export function projectMessage(
         : { created: message.time.created, completed: message.time.completed },
     ...(message.cost === undefined ? {} : { cost: message.cost }),
     ...(message.tokens === undefined ? {} : { tokens: cloneTokenUsage(message.tokens) }),
+    ...(message.native === undefined ? {} : { native: cloneMessageNative(message.native) }),
     // `finish` is the schema's "how did this end", and it is written on BOTH outcomes.
     //
     // ★ It used to be written only for an error. A turn that ended normally therefore carried

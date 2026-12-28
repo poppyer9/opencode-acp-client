@@ -135,6 +135,16 @@ export function cloneTokenUsage(tokens: TokenUsageInfo): TokenUsageInfo {
   };
 }
 
+/** OpenCode v2 `Session.Message.Native` envelope carrying per-turn ACP billing tokens. */
+export interface MessageNative {
+  acp: { turnTokens: TokenUsageInfo };
+}
+
+/** Return a deep-isolated copy of a `MessageNative` envelope. */
+export function cloneMessageNative(native: MessageNative): MessageNative {
+  return { acp: { turnTokens: cloneTokenUsage(native.acp.turnTokens) } };
+}
+
 /** INFERRED: mirrors the backend-oc's `streamPart` shape. */
 export interface TextPart {
   id: string;
@@ -218,8 +228,10 @@ export interface Message {
   parentID?: string;
   time: { created: number; completed?: number };
   cost?: number;
-  /** Per-step token usage matching the turn's `session.step.ended` payload. */
+  /** Latest step context occupancy (or prompt billing tokens on pure prompt-dialect turns). */
   tokens?: TokenUsageInfo;
+  /** Dual-reporting ACP extension carrying full per-turn billing tokens. */
+  native?: MessageNative;
   error?: { name: string; message: string };
   /**
    * A non-conversation notice shown in the transcript, modelled on the client's

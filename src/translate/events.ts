@@ -26,8 +26,8 @@
  * feature shows up as a log line instead of silence.
  */
 
-import type { BridgeEvent, Location, Part, Message, TokenUsageInfo } from '../contract.js';
-import { cloneTokenUsage, EVENT } from '../contract.js';
+import type { BridgeEvent, Location, Part, Message, MessageNative, TokenUsageInfo } from '../contract.js';
+import { cloneMessageNative, cloneTokenUsage, EVENT } from '../contract.js';
 import type { BridgeState, SessionRecord } from '../state.js';
 import { UPDATE, type SessionUpdate } from '../acp/types.js';
 import {
@@ -111,6 +111,10 @@ function zeroTokens(): TokenUsageInfo {
   return { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } };
 }
 
+function sumTokenCounts(tokens: TokenUsageInfo): number {
+  return tokens.input + tokens.output + tokens.reasoning + tokens.cache.read + tokens.cache.write;
+}
+
 function isZeroTokens(tokens: TokenUsageInfo): boolean {
   return (
     tokens.input === 0 &&
@@ -126,7 +130,7 @@ export class AcpTranslator {
   private readonly openParts = new Map<string, StreamPartState>();
   /** Next 0-based `ordinal` per session+message+kind (`text` / `reasoning`). */
   private readonly partOrdinals = new Map<string, number>();
-  /** Latest ACP `usage_update` context occupancy per session, used only as fallback for non-`PromptResponse.usage` agents. */
+  /** Latest valid ACP `usage_update` context occupancy per session, used on `session.step.ended.tokens` to keep OpenCode's Context meter accurate. */
   private readonly lastContextTokens = new Map<string, TokenUsageInfo>();
   /** Per-turn billing tokens from `PromptResponse.usage`, cleared on `beginTurn`/`endTurn`. */
   private readonly turnPromptTokens = new Map<string, TokenUsageInfo>();
@@ -597,13 +601,16 @@ export class AcpTranslator {
         ) {
           this.usageDialect.set(record.session.id, 'context');
         }
-        const tokens = this.resolveStepTokens(record.session.id, promptTokens);
+        const { tokens, native } = this.resolveStepUsage(record.session.id, promptTokens, sawUsageUpdate);
         const cost = this.lastCost.get(record.session.id) ?? 0;
         // Persist on the stored message so History API projection (`projectMessage`) matches
         // the live `session.step.ended` payload after TUI reload or tab switches.
         if (finishing) {
           finishing.cost = cost;
           finishing.tokens = cloneTokenUsage(tokens);
+          if (native) {
+            finishing.native = cloneMessageNative(native);
+          }
         }
         this.sink.emit({
           type: EVENT.stepEnded,
@@ -613,6 +620,7 @@ export class AcpTranslator {
             finish: 'stop',
             cost,
             tokens: cloneTokenUsage(tokens),
+            ...(native ? { native: cloneMessageNative(native) } : {}),
           },
           location: this.location,
         });
@@ -869,8 +877,8 @@ export class AcpTranslator {
    * inventing a split the agent never sent.
    */
   private applyUsage(record: SessionRecord, update: SessionUpdate): void {
-    const used = typeof update.used === 'number' ? update.used : 0;
-    const tokens = { input: used, output: 0, reasoning: 0, cache: { read: 0, write: 0 } };
+    const hasUsed = typeof update.used === 'number' && Number.isFinite(update.used) && update.used >= 0;
+    const used = hasUsed ? (update.used as number) : undefined;
     // `used` is tokens in context; `size` is the window the percentage is drawn
     // against. The TUI reads the window off the model's `limit.context`, so it is
     // kept per session for `modelCatalog()` to serve.
@@ -882,7 +890,7 @@ export class AcpTranslator {
     // be several times the window; treating it as "context" made the TUI show
     // e.g. 3.0M (304%) for a 1M model. Keep the previous (plausible) row instead.
     const size = this.lastContextSize.get(record.session.id);
-    if (size !== undefined && used > size) {
+    if (used !== undefined && size !== undefined && used > size) {
       this.log(
         `[bridge] usage_update used=${used} exceeds size=${size}; not a context count, keeping the previous usage`,
       );
@@ -896,39 +904,77 @@ export class AcpTranslator {
     if (rawCost && typeof rawCost === 'object' && !Array.isArray(rawCost)) {
       const amount = (rawCost as { amount?: unknown }).amount;
       const currency = (rawCost as { currency?: unknown }).currency;
-      if (typeof amount === 'number' && (currency === undefined || String(currency).toUpperCase() === 'USD')) {
+      if (
+        typeof amount === 'number' &&
+        Number.isFinite(amount) &&
+        (currency === undefined || String(currency).toUpperCase() === 'USD')
+      ) {
         cost = amount;
       }
     }
     this.lastCost.set(record.session.id, cost);
     record.session.cost = cost;
-    // Remembered so `session.step.ended` can carry context occupancy when a
-    // pure `usage_update` session does not report `PromptResponse.usage`.
-    this.lastContextTokens.set(record.session.id, tokens);
-    this.turnSawUsageUpdate.add(record.session.id);
-    // Once a session has accumulated real per-turn `PromptResponse.usage`, keep those
-    // cumulative totals on `session.usage.updated` instead of letting a mid-turn
-    // context snapshot (`used`, with `output`/`cache` zeroed) wipe `session.tokens`.
-    if (this.usageDialect.get(record.session.id) !== 'prompt') {
-      record.session.tokens = cloneTokenUsage(tokens);
+    if (used !== undefined) {
+      const tokens = { input: used, output: 0, reasoning: 0, cache: { read: 0, write: 0 } };
+      // Remembered so `session.step.ended` can carry context occupancy when a
+      // pure `usage_update` session does not report `PromptResponse.usage`.
+      this.lastContextTokens.set(record.session.id, tokens);
+      this.turnSawUsageUpdate.add(record.session.id);
+      // Once a session has accumulated real per-turn `PromptResponse.usage`, keep those
+      // cumulative totals on `session.usage.updated` instead of letting a mid-turn
+      // context snapshot (`used`, with `output`/`cache` zeroed) wipe `session.tokens`.
+      if (this.usageDialect.get(record.session.id) !== 'prompt') {
+        record.session.tokens = cloneTokenUsage(tokens);
+      }
     }
     this.emitSessionUsage(record.session.id, record.session.tokens);
   }
 
   /**
-   * Resolve `session.step.ended.tokens` purely from this turn's prompt usage and
-   * the session's learned dialect:
-   * - `prompt` sessions never fall back to mid-turn `usage_update` context counts;
-   * - `context` sessions keep `lastContextTokens` (including on interrupts) so the
-   *   sidebar meter stays intact;
-   * - unknown-dialect turns (first turn per bridge/translator lifetime before any
-   *   usage-bearing turn settles cleanly) emit zeroed tokens.
+   * Resolve `session.step.ended` `{ tokens, native }`:
+   * - `tokens` feeds OpenCode's built-in TUI `Context` meter, so whenever a valid
+   *   `usage_update` snapshot (`lastContextTokens`) exists for a dual-reporting turn
+   *   (received this turn, or needed to keep `total > size` from pinning `>100%`),
+   *   emit `lastContextTokens` on `tokens` and carry full per-turn billing in
+   *   `native.acp.turnTokens` (OpenCode v2 `Session.Message.Native`).
+   * - Pure `PromptResponse.usage` sessions (no `usage_update` seen) keep
+   *   `promptTokens` directly on `tokens` with no `native` override.
+   * - Pure `'context'` sessions keep `lastContextTokens` (including on interrupts)
+   *   with no `native` override.
+   * - `'prompt'` or unknown-dialect turns settling without `promptTokens` (e.g.
+   *   cancelled via Esc or omitted usage) preserve `lastContextTokens` on `tokens`
+   *   so the built-in `Context` meter does not blank out, while setting
+   *   `native.acp.turnTokens` to zeros so usage plugins never leak context occupancy
+   *   as uncached billing input.
    */
-  private resolveStepTokens(sessionId: string, promptTokens: TokenUsageInfo | undefined): TokenUsageInfo {
-    if (promptTokens) return promptTokens;
+  private resolveStepUsage(
+    sessionId: string,
+    promptTokens: TokenUsageInfo | undefined,
+    sawUsageUpdate: boolean,
+  ): { tokens: TokenUsageInfo; native?: MessageNative } {
+    const lastContext = this.lastContextTokens.get(sessionId);
+    if (promptTokens) {
+      const size = this.lastContextSize.get(sessionId);
+      const total = sumTokenCounts(promptTokens);
+      if (lastContext && (sawUsageUpdate || (size !== undefined && total > size))) {
+        return {
+          tokens: lastContext,
+          native: { acp: { turnTokens: promptTokens } },
+        };
+      }
+      return { tokens: promptTokens };
+    }
     const dialect = this.usageDialect.get(sessionId);
-    if (dialect === 'context') return this.lastContextTokens.get(sessionId) ?? zeroTokens();
-    return zeroTokens();
+    if (dialect === 'context') {
+      return { tokens: lastContext ?? zeroTokens() };
+    }
+    if (lastContext && !isZeroTokens(lastContext)) {
+      return {
+        tokens: lastContext,
+        native: { acp: { turnTokens: zeroTokens() } },
+      };
+    }
+    return { tokens: zeroTokens() };
   }
 
   /** The context window the agent reported for this session, if it sent one. */
@@ -986,7 +1032,7 @@ export class AcpTranslator {
       totalTokens?: unknown;
     };
     const isFiniteNumber = (value: unknown): value is number =>
-      typeof value === 'number' && Number.isFinite(value);
+      typeof value === 'number' && Number.isFinite(value) && value >= 0;
     const hasUsageField =
       isFiniteNumber(raw.inputTokens) ||
       isFiniteNumber(raw.outputTokens) ||
@@ -1033,12 +1079,11 @@ export class AcpTranslator {
       }
       return;
     }
-    // Deliberate tradeoff (no separate bridge usage ledger): keep the agent's full
-    // per-turn `PromptResponse.usage` on `session.step.ended` even when a multi-step
-    // agentic turn's total exceeds the context window `size`. Dropping `total > size`
-    // silently lost the heaviest turns from TUI usage plugins (e.g. CacheHit / Timeline);
-    // the explicit tradeoff is that the built-in sidebar context meter may temporarily
-    // show >100% until the next smaller turn settles.
+    // Keep the full per-turn `PromptResponse.usage` for this turn. When the session
+    // also provides valid `usage_update` context occupancy, `endTurn` puts
+    // `lastContextTokens` on `session.step.ended.tokens` (so the built-in Context
+    // meter never shows >100%) and attaches this full breakdown under
+    // `session.step.ended.native.acp.turnTokens` for usage plugins (e.g. CacheHit).
     this.turnPromptTokens.set(record.session.id, tokens);
     // `session.usage.updated` carries the cumulative session aggregate (which TUI plugins
     // like CacheHit read via `session.get()`), while `session.step.ended` carries this turn.
