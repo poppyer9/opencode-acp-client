@@ -868,7 +868,7 @@ describe('LocalSubagentTap', () => {
           status: 'DONE',
           input_tokens: -5,
           cache_read_tokens: 'bad',
-          output_tokens: Number.NaN,
+          output_tokens: null,
           tool_calls: [{ name: 'read_file', args: { Path: '"package.json"' } }],
         }),
         JSON.stringify({
@@ -1505,23 +1505,38 @@ describe('BridgeServer + LocalSubagentTap integration', () => {
           ),
       );
 
-      // Session aggregate matches cumulative Turn 1 billing (never overwritten with single-step context).
-      const childAfterT1 = ((await (await fetch(`${url}/api/session/${child.id}`)).json()) as {
-        data: { tokens: { input: number; output: number; reasoning: number; cache: { read: number; write: number } } };
-      }).data;
-      expect(childAfterT1.tokens).toEqual({
+      type TokenShape = {
+        input: number;
+        output: number;
+        reasoning: number;
+        cache: { read: number; write: number };
+      };
+      type StepEndedPayload = {
+        sessionID?: string;
+        tokens: TokenShape;
+        native?: { acp?: { turnTokens?: TokenShape } };
+      };
+      const readSessionTokens = async (id: string): Promise<TokenShape> =>
+        ((await (await fetch(`${url}/api/session/${id}`)).json()) as { data: { tokens: TokenShape } }).data.tokens;
+      const stepEndedFor = (id: string): StepEndedPayload[] =>
+        stream.events
+          .filter((e) => e.type === 'session.step.ended' && (e.data as { sessionID?: string }).sessionID === id)
+          .map((e) => e.data as StepEndedPayload);
+
+      // Session aggregate matches cumulative Turn 1 billing with a single usage event (no duplicate from context snapshot).
+      expect(await readSessionTokens(child.id)).toEqual({
         input: 1300,
         output: 300,
         reasoning: 0,
         cache: { read: 1200, write: 0 },
       });
+      expect(
+        stream.events.filter(
+          (e) => e.type === 'session.usage.updated' && (e.data as { sessionID?: string }).sessionID === child.id,
+        ),
+      ).toHaveLength(1);
 
-      const stepEndedT1 = stream.events.find(
-        (e) => e.type === 'session.step.ended' && (e.data as { sessionID?: string }).sessionID === child.id,
-      )?.data as {
-        tokens: { input: number; output: number; reasoning: number; cache: { read: number; write: number } };
-        native?: { acp?: { turnTokens?: { input: number; output: number; reasoning: number; cache: { read: number; write: number } } } };
-      };
+      const stepEndedT1 = stepEndedFor(child.id)[0]!;
       expect(stepEndedT1.tokens).toEqual({
         input: 1600,
         output: 0,
@@ -1537,10 +1552,7 @@ describe('BridgeServer + LocalSubagentTap integration', () => {
 
       // Projected history matches the live step payload.
       const msgsT1 = ((await (await fetch(`${url}/api/session/${child.id}/message`)).json()) as {
-        data: Array<{
-          tokens?: { input: number; output: number; reasoning: number; cache: { read: number; write: number } };
-          native?: { acp?: { turnTokens?: { input: number; output: number; reasoning: number; cache: { read: number; write: number } } } };
-        }>;
+        data: Array<{ tokens?: TokenShape; native?: { acp?: { turnTokens?: TokenShape } } }>;
       }).data;
       expect(msgsT1[0]?.tokens).toEqual(stepEndedT1.tokens);
       expect(msgsT1[0]?.native?.acp?.turnTokens).toEqual(stepEndedT1.native?.acp?.turnTokens);
@@ -1577,22 +1589,19 @@ describe('BridgeServer + LocalSubagentTap integration', () => {
           ).length >= 2,
       );
 
-      const childAfterT2 = ((await (await fetch(`${url}/api/session/${child.id}`)).json()) as {
-        data: { tokens: { input: number; output: number; reasoning: number; cache: { read: number; write: number } } };
-      }).data;
-      expect(childAfterT2.tokens).toEqual({
+      expect(await readSessionTokens(child.id)).toEqual({
         input: 1800,
         output: 350,
         reasoning: 0,
         cache: { read: 2800, write: 0 },
       });
+      expect(
+        stream.events.filter(
+          (e) => e.type === 'session.usage.updated' && (e.data as { sessionID?: string }).sessionID === child.id,
+        ),
+      ).toHaveLength(2);
 
-      const stepEndedT2 = stream.events.filter(
-        (e) => e.type === 'session.step.ended' && (e.data as { sessionID?: string }).sessionID === child.id,
-      )[1]?.data as {
-        tokens: { input: number; output: number; reasoning: number; cache: { read: number; write: number } };
-        native?: { acp?: { turnTokens?: { input: number; output: number; reasoning: number; cache: { read: number; write: number } } } };
-      };
+      const stepEndedT2 = stepEndedFor(child.id)[1]!;
       expect(stepEndedT2.tokens).toEqual({
         input: 2150,
         output: 0,
@@ -1613,10 +1622,20 @@ describe('BridgeServer + LocalSubagentTap integration', () => {
         body: '{}',
       });
       expect(await intRes.json()).toMatchObject({ interrupted: true });
-      const interruptedData = ((await (await fetch(`${url}/api/session/${interruptedChild.id}`)).json()) as {
-        data: { tokens: { input: number; output: number; reasoning: number; cache: { read: number; write: number } } };
-      }).data;
-      expect(interruptedData.tokens).toEqual({
+      expect(await readSessionTokens(interruptedChild.id)).toEqual({
+        input: 600,
+        output: 50,
+        reasoning: 0,
+        cache: { read: 300, write: 0 },
+      });
+      const interruptedStep = stepEndedFor(interruptedChild.id)[0]!;
+      expect(interruptedStep.tokens).toEqual({
+        input: 950,
+        output: 0,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      });
+      expect(interruptedStep.native?.acp?.turnTokens).toEqual({
         input: 600,
         output: 50,
         reasoning: 0,

@@ -1164,6 +1164,21 @@ export class AcpTranslator {
     this.emitSessionUsage(record.session.id, nextSessionTokens);
   }
 
+  /**
+   * Record a single-step context occupancy snapshot without mutating `session.cost`,
+   * overwriting `session.tokens`, or emitting a duplicate `session.usage.updated`.
+   */
+  recordContextTokens(record: SessionRecord, used: number): void {
+    if (!Number.isFinite(used) || used <= 0) return;
+    this.lastContextTokens.set(record.session.id, {
+      input: used,
+      output: 0,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
+    });
+    this.turnSawUsageUpdate.add(record.session.id);
+  }
+
   // ---------------------------------------------------------------- internals
 
   private emitSessionUsage(sessionId: string, tokens: TokenUsageInfo): void {
