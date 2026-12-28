@@ -818,6 +818,204 @@ describe('LocalSubagentTap', () => {
     );
     await waitFor(() => events.some((e) => e.childSessionId === delayedUuid && e.status === 'running'), 2000);
   });
+
+  it('accumulates per-turn PLANNER_RESPONSE token usage and last-step context occupancy, and resets across wake-ups without double-counting', async () => {
+    const appDataDir = makeTempDir();
+    const parentUuid = '12121212-3434-4565-8787-909090909090';
+    const childUuid = '34343434-5656-4787-8909-121212121212';
+    const emitted: ChildSessionEvent[] = [];
+    const tap = new LocalSubagentTap({
+      appDataDir,
+      pollIntervalMs: 25,
+      onChildEvent: (_root, event) => emitted.push(event),
+    });
+    taps.push(tap);
+    tap.registerParent(parentUuid);
+
+    const file = transcriptPath(appDataDir, childUuid);
+    writeFileSync(
+      file,
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-28T19:00:00Z sender=${parentUuid} priority=MESSAGE_PRIORITY_HIGH content=Turn 1\n</SYSTEM_MESSAGE>`,
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          input_tokens: 1000,
+          cache_read_tokens: 0,
+          output_tokens: 200,
+          tool_calls: [{ name: 'read_file', args: { Path: '"README.md"' } }],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'ok',
+        }),
+        // Include malformed token fields on step 3 to confirm they are ignored safely.
+        JSON.stringify({
+          step_index: 3,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          input_tokens: -5,
+          cache_read_tokens: 'bad',
+          output_tokens: Number.NaN,
+          tool_calls: [{ name: 'read_file', args: { Path: '"package.json"' } }],
+        }),
+        JSON.stringify({
+          step_index: 4,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'ok',
+        }),
+        JSON.stringify({
+          step_index: 5,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          input_tokens: 300,
+          cache_read_tokens: 1200,
+          output_tokens: 100,
+          content: 'TURN_1_DONE',
+        }),
+      ].join('\n') + '\n',
+    );
+
+    await waitFor(() => emitted.some((e) => e.type === 'status' && e.status === 'completed'));
+    const turn1Done = emitted.find((e) => e.type === 'status' && e.status === 'completed');
+    expect(turn1Done?.turnUsage).toEqual({
+      inputTokens: 1300,
+      outputTokens: 300,
+      cachedReadTokens: 1200,
+    });
+    // Last step single-call context occupancy: 300 + 1200 + 100 = 1600 (not cumulative 2800).
+    expect(turn1Done?.lastContextTokens).toBe(1600);
+
+    // Wake the same child for Turn 2 via SYSTEM_MESSAGE.
+    appendFileSync(
+      file,
+      [
+        JSON.stringify({
+          step_index: 6,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-28T19:01:00Z sender=${parentUuid} priority=MESSAGE_PRIORITY_HIGH content=Turn 2\n</SYSTEM_MESSAGE>`,
+        }),
+        JSON.stringify({
+          step_index: 7,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          input_tokens: 500,
+          cache_read_tokens: 1600,
+          output_tokens: 50,
+          content: 'TURN_2_DONE',
+        }),
+      ].join('\n') + '\n',
+    );
+
+    await waitFor(() => emitted.filter((e) => e.type === 'status' && e.status === 'completed').length === 2);
+    const turn2Done = emitted.filter((e) => e.type === 'status' && e.status === 'completed')[1];
+    expect(turn2Done?.turnUsage).toEqual({
+      inputTokens: 500,
+      outputTokens: 50,
+      cachedReadTokens: 1600,
+    });
+    expect(turn2Done?.lastContextTokens).toBe(2150);
+  });
+
+  it('flushes partial turnUsage on failed and interrupted tapped children', async () => {
+    const appDataDir = makeTempDir();
+    const parentUuid = 'abababab-1212-4343-8585-cdcdcdcdcdcd';
+    const failChild = 'efefefef-1212-4343-8585-010101010101';
+    const interruptChild = 'dededede-1212-4343-8585-020202020202';
+    const emitted: ChildSessionEvent[] = [];
+    const tap = new LocalSubagentTap({
+      appDataDir,
+      pollIntervalMs: 25,
+      onChildEvent: (_root, event) => emitted.push(event),
+    });
+    taps.push(tap);
+    tap.registerParent(parentUuid);
+
+    writeFileSync(
+      transcriptPath(appDataDir, failChild),
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-28T19:02:00Z sender=${parentUuid} priority=MESSAGE_PRIORITY_HIGH content=Fail run\n</SYSTEM_MESSAGE>`,
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'ERROR',
+          input_tokens: 400,
+          cache_read_tokens: 100,
+          output_tokens: 25,
+        }),
+      ].join('\n') + '\n',
+    );
+    writeFileSync(
+      transcriptPath(appDataDir, interruptChild),
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-28T19:02:00Z sender=${parentUuid} priority=MESSAGE_PRIORITY_HIGH content=Interrupt run\n</SYSTEM_MESSAGE>`,
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          input_tokens: 700,
+          cache_read_tokens: 200,
+          output_tokens: 80,
+          tool_calls: [{ name: 'run_command', args: { CommandLine: '"sleep 60"' } }],
+        }),
+      ].join('\n') + '\n',
+    );
+
+    await waitFor(
+      () =>
+        emitted.some((e) => e.childSessionId === failChild && e.status === 'failed') &&
+        emitted.some((e) => e.childSessionId === interruptChild && e.type === 'update'),
+    );
+    tap.markChildInterrupted(interruptChild);
+
+    const failedEvent = emitted.find((e) => e.childSessionId === failChild && e.status === 'failed');
+    expect(failedEvent?.turnUsage).toEqual({
+      inputTokens: 400,
+      outputTokens: 25,
+      cachedReadTokens: 100,
+    });
+    expect(failedEvent?.lastContextTokens).toBe(525);
+
+    const interruptedEvent = emitted.find((e) => e.childSessionId === interruptChild && e.status === 'interrupted');
+    expect(interruptedEvent?.turnUsage).toEqual({
+      inputTokens: 700,
+      outputTokens: 80,
+      cachedReadTokens: 200,
+    });
+    expect(interruptedEvent?.lastContextTokens).toBe(980);
+  });
 });
 
 describe('BridgeServer + LocalSubagentTap integration', () => {
@@ -1167,6 +1365,263 @@ describe('BridgeServer + LocalSubagentTap integration', () => {
       }).data;
       expect(child1Msgs.flatMap((m) => m.content ?? []).some((p) => p.type === 'text' && String(p.text).includes('SWARM_WORKER_1_DONE'))).toBe(true);
       expect(child2Msgs.flatMap((m) => m.content ?? []).some((p) => p.type === 'text' && String(p.text).includes('SWARM_WORKER_2_DONE'))).toBe(true);
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('publishes tapped child billing totals, single-step context tokens, and native.acp.turnTokens across turns and interrupts', async () => {
+    const appDataDir = makeTempDir();
+    const server = new BridgeServer({
+      command: process.execPath,
+      args: [FAKE_AGENT, '--app-data-dir', appDataDir],
+      directory: process.cwd(),
+      port: 0,
+      localSubagentTap: true,
+      localSubagentTapPollMs: 25,
+      env: {
+        FAKE_ACP_UUID_SESSIONS: '1',
+        FAKE_ACP_HANG: '1',
+        FAKE_ACP_HANG_SUBAGENT: '1',
+      },
+      onLog: () => {},
+    });
+    servers.push(server);
+    const { host, port } = await server.listen();
+    const url = `http://${host}:${port}`;
+
+    const stream = openSse(url);
+    await stream.ready;
+    try {
+      const createRes = await fetch(`${url}/api/session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const parentId = ((await createRes.json()) as { data: { id: string } }).data.id;
+
+      await fetch(`${url}/api/session/${parentId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ parts: [{ type: 'text', text: 'spawn child for token tracking' }] }),
+      });
+
+      const internals = server as unknown as {
+        localTap: (LocalSubagentTap & { ownedParents: Set<string> }) | null;
+      };
+      await waitFor(() => (internals.localTap?.ownedParents.size ?? 0) === 1);
+      const [parentAcpId] = [...internals.localTap!.ownedParents];
+
+      const childUuid = '77777777-1111-4222-8333-444444444444';
+      const interruptedChildUuid = '88888888-1111-4222-8333-444444444444';
+      const childFile = transcriptPath(appDataDir, childUuid);
+      writeFileSync(
+        childFile,
+        [
+          JSON.stringify({
+            step_index: 0,
+            source: 'SYSTEM',
+            type: 'SYSTEM_MESSAGE',
+            status: 'DONE',
+            content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-28T19:05:00Z sender=${parentAcpId} priority=MESSAGE_PRIORITY_HIGH content=Turn 1\n</SYSTEM_MESSAGE>`,
+          }),
+          JSON.stringify({
+            step_index: 1,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            input_tokens: 1000,
+            cache_read_tokens: 0,
+            output_tokens: 200,
+            tool_calls: [{ name: 'read_file', args: { Path: '"README.md"' } }],
+          }),
+          JSON.stringify({
+            step_index: 2,
+            source: 'MODEL',
+            type: 'GENERIC',
+            status: 'DONE',
+            content: 'ok',
+          }),
+          JSON.stringify({
+            step_index: 3,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            input_tokens: 300,
+            cache_read_tokens: 1200,
+            output_tokens: 100,
+            content: 'TURN_1_COMPLETE',
+          }),
+        ].join('\n') + '\n',
+      );
+      writeFileSync(
+        transcriptPath(appDataDir, interruptedChildUuid),
+        [
+          JSON.stringify({
+            step_index: 0,
+            source: 'SYSTEM',
+            type: 'SYSTEM_MESSAGE',
+            status: 'DONE',
+            content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-28T19:05:00Z sender=${parentAcpId} priority=MESSAGE_PRIORITY_HIGH content=Long task\n</SYSTEM_MESSAGE>`,
+          }),
+          JSON.stringify({
+            step_index: 1,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            input_tokens: 600,
+            cache_read_tokens: 300,
+            output_tokens: 50,
+            tool_calls: [{ name: 'run_command', args: { CommandLine: '"sleep 60"' } }],
+          }),
+        ].join('\n') + '\n',
+      );
+
+      let children: Array<{ id: string; acpSessionId?: string }> = [];
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const listRes = await fetch(`${url}/api/session?parentID=${parentId}`);
+        children = ((await listRes.json()) as { data: Array<{ id: string; acpSessionId?: string }> }).data;
+        if (children.length === 2) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const child = children.find((c) => c.acpSessionId === childUuid)!;
+      const interruptedChild = children.find((c) => c.acpSessionId === interruptedChildUuid)!;
+      expect(child).toBeDefined();
+      expect(interruptedChild).toBeDefined();
+
+      // Wait for Turn 1 completion and for the second child's tool call to arrive.
+      await stream.until(
+        (evts) =>
+          evts.some(
+            (e) =>
+              e.type === 'session.execution.succeeded' &&
+              (e.data as { sessionID?: string }).sessionID === child.id,
+          ) &&
+          evts.some(
+            (e) =>
+              e.type === 'session.tool.input.started' &&
+              (e.data as { sessionID?: string }).sessionID === interruptedChild.id,
+          ),
+      );
+
+      // Session aggregate matches cumulative Turn 1 billing (never overwritten with single-step context).
+      const childAfterT1 = ((await (await fetch(`${url}/api/session/${child.id}`)).json()) as {
+        data: { tokens: { input: number; output: number; reasoning: number; cache: { read: number; write: number } } };
+      }).data;
+      expect(childAfterT1.tokens).toEqual({
+        input: 1300,
+        output: 300,
+        reasoning: 0,
+        cache: { read: 1200, write: 0 },
+      });
+
+      const stepEndedT1 = stream.events.find(
+        (e) => e.type === 'session.step.ended' && (e.data as { sessionID?: string }).sessionID === child.id,
+      )?.data as {
+        tokens: { input: number; output: number; reasoning: number; cache: { read: number; write: number } };
+        native?: { acp?: { turnTokens?: { input: number; output: number; reasoning: number; cache: { read: number; write: number } } } };
+      };
+      expect(stepEndedT1.tokens).toEqual({
+        input: 1600,
+        output: 0,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      });
+      expect(stepEndedT1.native?.acp?.turnTokens).toEqual({
+        input: 1300,
+        output: 300,
+        reasoning: 0,
+        cache: { read: 1200, write: 0 },
+      });
+
+      // Projected history matches the live step payload.
+      const msgsT1 = ((await (await fetch(`${url}/api/session/${child.id}/message`)).json()) as {
+        data: Array<{
+          tokens?: { input: number; output: number; reasoning: number; cache: { read: number; write: number } };
+          native?: { acp?: { turnTokens?: { input: number; output: number; reasoning: number; cache: { read: number; write: number } } } };
+        }>;
+      }).data;
+      expect(msgsT1[0]?.tokens).toEqual(stepEndedT1.tokens);
+      expect(msgsT1[0]?.native?.acp?.turnTokens).toEqual(stepEndedT1.native?.acp?.turnTokens);
+
+      // Wake the same child for Turn 2 and confirm cumulative session totals add Turn 2 without double-counting Turn 1.
+      appendFileSync(
+        childFile,
+        [
+          JSON.stringify({
+            step_index: 4,
+            source: 'SYSTEM',
+            type: 'SYSTEM_MESSAGE',
+            status: 'DONE',
+            content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-28T19:06:00Z sender=${parentAcpId} priority=MESSAGE_PRIORITY_HIGH content=Turn 2\n</SYSTEM_MESSAGE>`,
+          }),
+          JSON.stringify({
+            step_index: 5,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            input_tokens: 500,
+            cache_read_tokens: 1600,
+            output_tokens: 50,
+            content: 'TURN_2_COMPLETE',
+          }),
+        ].join('\n') + '\n',
+      );
+      await stream.until(
+        (evts) =>
+          evts.filter(
+            (e) =>
+              e.type === 'session.execution.succeeded' &&
+              (e.data as { sessionID?: string }).sessionID === child.id,
+          ).length >= 2,
+      );
+
+      const childAfterT2 = ((await (await fetch(`${url}/api/session/${child.id}`)).json()) as {
+        data: { tokens: { input: number; output: number; reasoning: number; cache: { read: number; write: number } } };
+      }).data;
+      expect(childAfterT2.tokens).toEqual({
+        input: 1800,
+        output: 350,
+        reasoning: 0,
+        cache: { read: 2800, write: 0 },
+      });
+
+      const stepEndedT2 = stream.events.filter(
+        (e) => e.type === 'session.step.ended' && (e.data as { sessionID?: string }).sessionID === child.id,
+      )[1]?.data as {
+        tokens: { input: number; output: number; reasoning: number; cache: { read: number; write: number } };
+        native?: { acp?: { turnTokens?: { input: number; output: number; reasoning: number; cache: { read: number; write: number } } } };
+      };
+      expect(stepEndedT2.tokens).toEqual({
+        input: 2150,
+        output: 0,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      });
+      expect(stepEndedT2.native?.acp?.turnTokens).toEqual({
+        input: 500,
+        output: 50,
+        reasoning: 0,
+        cache: { read: 1600, write: 0 },
+      });
+
+      // Interrupting the second child flushes its partial turn usage onto session totals and step.ended.
+      const intRes = await fetch(`${url}/api/session/${interruptedChild.id}/interrupt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      expect(await intRes.json()).toMatchObject({ interrupted: true });
+      const interruptedData = ((await (await fetch(`${url}/api/session/${interruptedChild.id}`)).json()) as {
+        data: { tokens: { input: number; output: number; reasoning: number; cache: { read: number; write: number } } };
+      }).data;
+      expect(interruptedData.tokens).toEqual({
+        input: 600,
+        output: 50,
+        reasoning: 0,
+        cache: { read: 300, write: 0 },
+      });
     } finally {
       stream.close();
     }

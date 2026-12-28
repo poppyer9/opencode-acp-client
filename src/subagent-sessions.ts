@@ -27,6 +27,12 @@
 
 export type ChildStatus = 'created' | 'running' | 'completed' | 'failed' | 'interrupted';
 
+export interface ChildTurnUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cachedReadTokens: number;
+}
+
 export interface ChildSessionEvent {
   rootSessionId?: string;
   childSessionId?: string;
@@ -38,6 +44,10 @@ export interface ChildSessionEvent {
   status?: ChildStatus;
   error?: { type?: string; message?: string };
   update?: { sessionUpdate?: string; [key: string]: unknown };
+  /** Fork-only: cumulative per-turn billing tokens observed in local transcript.jsonl. */
+  turnUsage?: ChildTurnUsage;
+  /** Fork-only: single-step context occupancy from the latest planner call in this turn. */
+  lastContextTokens?: number;
 }
 
 /** What one delegated run has done so far. */

@@ -6338,6 +6338,17 @@ export class BridgeServer {
           if (event.status === 'failed' && !childRecord.busy && childRecord.messages.length === 0) {
             childTranslator.beginTurn(childRecord);
           }
+          // Call recordPromptUsage BEFORE usage_update so session.tokens transitions
+          // straight to exact billing totals instead of flashing a provisional context snapshot.
+          if (event.turnUsage) {
+            childTranslator.recordPromptUsage(childRecord, event.turnUsage);
+          }
+          if (typeof event.lastContextTokens === 'number' && Number.isFinite(event.lastContextTokens) && event.lastContextTokens > 0) {
+            childTranslator.apply(childRecord, {
+              sessionUpdate: 'usage_update',
+              used: event.lastContextTokens,
+            });
+          }
           if (childRecord.busy) {
             if (event.status === 'interrupted') childRecord.interruptRequested = true;
             childTranslator.endTurn(

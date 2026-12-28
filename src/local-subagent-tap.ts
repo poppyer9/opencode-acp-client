@@ -18,7 +18,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 
-import type { ChildSessionEvent } from './subagent-sessions.js';
+import type { ChildSessionEvent, ChildTurnUsage } from './subagent-sessions.js';
 
 const DEFAULT_POLL_INTERVAL_MS = 200;
 const PENDING_DIR_TTL_MS = 60_000;
@@ -58,6 +58,9 @@ interface TranscriptLine {
   thinking?: unknown;
   content?: unknown;
   tool_calls?: unknown;
+  input_tokens?: unknown;
+  cache_read_tokens?: unknown;
+  output_tokens?: unknown;
 }
 
 interface PendingTool {
@@ -77,6 +80,12 @@ interface TappedChild {
   pendingTools: PendingTool[];
   status: 'running' | 'completed' | 'failed' | 'interrupted';
   watcher: FSWatcher | null;
+  turnUsage?: ChildTurnUsage;
+  lastContextTokens?: number;
+}
+
+function readTokenCount(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
 }
 
 interface CandidateFile {
@@ -692,6 +701,7 @@ export class LocalSubagentTap {
       if (child.status !== 'running') {
         this.emitStatus(child, 'running');
       }
+      this.accumulateTurnUsage(child, entry);
       if (typeof entry.thinking === 'string' && entry.thinking.length > 0) {
         this.emitUpdate(child, {
           sessionUpdate: 'agent_thought_chunk',
@@ -752,14 +762,38 @@ export class LocalSubagentTap {
     }
   }
 
+  private accumulateTurnUsage(child: TappedChild, entry: TranscriptLine): void {
+    const input = readTokenCount(entry.input_tokens);
+    const cachedRead = readTokenCount(entry.cache_read_tokens);
+    const output = readTokenCount(entry.output_tokens);
+    const stepTotal = input + cachedRead + output;
+    if (stepTotal <= 0) return;
+
+    const current = child.turnUsage ?? { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0 };
+    child.turnUsage = {
+      inputTokens: current.inputTokens + input,
+      outputTokens: current.outputTokens + output,
+      cachedReadTokens: current.cachedReadTokens + cachedRead,
+    };
+    child.lastContextTokens = stepTotal;
+  }
+
   private emitStatus(
     child: TappedChild,
     status: 'running' | 'completed' | 'failed' | 'interrupted',
     prompt?: string,
   ): void {
     child.status = status;
+    let turnUsage: ChildTurnUsage | undefined;
+    let lastContextTokens: number | undefined;
     if (status === 'interrupted') {
       child.pendingTools = [];
+    }
+    if (status === 'completed' || status === 'failed' || status === 'interrupted') {
+      turnUsage = child.turnUsage;
+      lastContextTokens = child.lastContextTokens;
+      child.turnUsage = undefined;
+      child.lastContextTokens = undefined;
     }
     this.onChildEvent(child.rootUuid, {
       rootSessionId: child.rootUuid,
@@ -767,6 +801,8 @@ export class LocalSubagentTap {
       parentSessionId: child.parentUuid,
       depth: child.depth,
       ...(prompt ? { prompt } : {}),
+      ...(turnUsage ? { turnUsage } : {}),
+      ...(lastContextTokens !== undefined ? { lastContextTokens } : {}),
       type: 'status',
       status,
     });
