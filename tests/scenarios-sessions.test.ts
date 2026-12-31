@@ -11,6 +11,8 @@ import { basename, dirname, join } from 'node:path';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { BridgeServer, canonicalPath, derivedTitle, markTitle, projectIdFor } from '../src/server.js';
 import { resolveSessionId } from '../src/index.js';
+import { SessionMap } from '../src/session-map.js';
+import { syncSessions } from '../src/sessions-command.js';
 import { removeDirSync } from './remove-dir.js';
 import {
   createScenarioHarness,
@@ -872,6 +874,106 @@ describe('the two session verbs the current client actually sends', () => {
     // `session/delete`: it is only logged once the request succeeded. It failed before
     // because the request and `dispose()` were fired separately and dispose won —
     // `AcpError: client disposed`, with the agent never hearing anything.
+  });
+
+  it('tombstones the scoped session-sync alias on DELETE without poisoning other directories or agents', async () => {
+    const mapDir = mkdtempSync(join(tmpdir(), 'oac-delete-sync-'));
+    const mapFile = join(mapDir, 'sessions.json');
+    const previousMap = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapFile;
+    try {
+      const url = await start('rich-turn');
+      const session = await createSession(url);
+      await runTurn(url, session);
+
+      // Flush the map via a clean read of what the bridge recorded before deleting.
+      await until('session map flushed', () => existsSync(mapFile));
+      const before = new SessionMap(() => {});
+      const recorded = before.entries().find(([id]) => id === session);
+      expect(recorded).toBeDefined();
+      const [, entry] = recorded!;
+      expect(entry.agent).toBeDefined();
+      expect(entry.directory).toBeDefined();
+
+      const response = await fetch(`${url}/api/session/${session}`, { method: 'DELETE' });
+      expect(response.status).toBe(204);
+      // Close server so SessionMap flushes synchronously to disk.
+      const server = servers.pop();
+      if (server) await server.close();
+
+      const reloaded = new SessionMap(() => {});
+      // Re-running session sync for the same (agent, directory, acpSessionId) must skip as deleted.
+      const sameScope = syncSessions({
+        map: reloaded,
+        agent: entry.agent!,
+        directory: entry.directory!,
+        sessions: [
+          {
+            sessionId: entry.acpSessionId,
+            cwd: entry.directory!,
+            title: 'Deleted in TUI',
+            updatedAt: '2026-12-30T00:00:00Z',
+          },
+        ],
+      });
+      expect(sameScope.imported).toBe(0);
+      expect(sameScope.skipped).toBe(1);
+      expect(sameScope.entries[0]?.reason).toBe('deleted');
+
+      // Different directory or different agent with the same raw acpSessionId must NOT be poisoned.
+      const otherDir = syncSessions({
+        map: reloaded,
+        agent: entry.agent!,
+        directory: '/other-workspace',
+        sessions: [
+          {
+            sessionId: entry.acpSessionId,
+            cwd: '/other-workspace',
+            title: 'Other workspace chat',
+            updatedAt: '2026-12-30T00:00:00Z',
+          },
+        ],
+      });
+      expect(otherDir.imported).toBe(1);
+      expect(otherDir.skipped).toBe(0);
+
+      // Deleting a pre-created resumed session (before ensureAgent binds target.acpSessionId)
+      // must still tombstone its scoped alias via SessionMap lookup.
+      const resumed = new SessionMap(() => {});
+      resumed.remember('ses_resumed_del', 'acp-resumed-del', entry.directory!, 'Resumed tab', entry.agent!, true);
+      resumed.flush();
+      const resumedUrl = await start('rich-turn', {
+        resumeVisibleSessionId: 'ses_resumed_del',
+        resumeSession: 'acp-resumed-del',
+        continueMode: true,
+      });
+      const delResumed = await fetch(`${resumedUrl}/api/session/ses_resumed_del`, { method: 'DELETE' });
+      expect(delResumed.status).toBe(204);
+      const resumedServer = servers.pop();
+      if (resumedServer) await resumedServer.close();
+
+      const reloaded2 = new SessionMap(() => {});
+      const syncResumed = syncSessions({
+        map: reloaded2,
+        agent: entry.agent!,
+        directory: entry.directory!,
+        sessions: [
+          {
+            sessionId: 'acp-resumed-del',
+            cwd: entry.directory!,
+            title: 'Resumed tab',
+            updatedAt: '2026-12-30T00:00:00Z',
+          },
+        ],
+      });
+      expect(syncResumed.imported).toBe(0);
+      expect(syncResumed.skipped).toBe(1);
+      expect(syncResumed.entries[0]?.reason).toBe('deleted');
+    } finally {
+      if (previousMap === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+      else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = previousMap;
+      deferredRemovals.push(mapDir);
+    }
   });
 });
 

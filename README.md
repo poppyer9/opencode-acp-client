@@ -225,7 +225,9 @@ list internal/private sessions there, so `GET /api/session` stays map-only and i
 explicit command. `--match` / `--exclude` are **case-insensitive** regular expressions tested
 against the title; rows whose `cwd` is missing are treated as the target `--directory` (default:
 current directory); `--dry-run` previews without writing; a remote `updatedAt` is kept (or `0` when
-absent) so undated old conversations never jump ahead of recent ones in `-c`.
+absent) so undated old conversations never jump ahead of recent ones in `-c`; deleting a session in
+the TUI records a 30-day tombstone scoped to `(agent, directory, sessionId)` so later `session sync`
+skips it without affecting other agents or directories (re-opening the session clears the tombstone).
 
 ## Platforms and versions measured
 

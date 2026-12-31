@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -13,7 +16,7 @@ import {
   syncSessions,
   truncateMiddle,
 } from '../src/sessions-command.js';
-import type { SessionMap, SessionMapEntry } from '../src/session-map.js';
+import { SessionMap, type SessionMapEntry } from '../src/session-map.js';
 
 /** The listing only reads `entries()`, so the map can be a stub. */
 const fakeMap = (rows: Record<string, Partial<SessionMapEntry>>): SessionMap =>
@@ -415,5 +418,159 @@ describe('syncing remote sessions into the map', () => {
     });
     expect(res2.imported).toBe(1);
     expect([...mem2.data.values()][0]?.updatedAt).toBe(0);
+  });
+
+  it('scopes deleted tombstones to (agent, directory, acpSessionId) without poisoning other agents or directories', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oac-sync-scope-'));
+    const prev = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = join(dir, 'sessions.json');
+    try {
+      const agentA = { command: 'agent-a', args: ['acp'] };
+      const agentB = { command: 'agent-b', args: ['acp'] };
+      const deletedAlias = importedVisibleId(agentA, '/w1', 'shared-1');
+
+      const map = new SessionMap(() => {});
+      map.remember('ses_a1', 'shared-1', '/w1', 'Agent A chat', agentA, true);
+      map.remember('ses_b1', 'shared-1', '/w1', undefined, agentB, true);
+      map.remember('ses_a2', 'shared-1', '/w2', 'Agent A w2', agentA, true);
+      // Simulate TUI delete for (agentA, /w1, shared-1): forgets visible id, raw id, and scoped alias.
+      map.forget('ses_a1', 'shared-1', deletedAlias);
+      map.flush();
+
+      const reloaded = new SessionMap(() => {});
+      // Same (agentA, /w1, shared-1) must be skipped as deleted.
+      const resA1 = syncSessions({
+        map: reloaded,
+        agent: agentA,
+        directory: '/w1',
+        sessions: [{ sessionId: 'shared-1', cwd: '/w1', title: 'Agent A chat', updatedAt: '2026-12-29T00:00:00Z' }],
+      });
+      expect(resA1.imported).toBe(0);
+      expect(resA1.skipped).toBe(1);
+      expect(resA1.entries[0]?.reason).toBe('deleted');
+
+      // Different agent (agentB, /w1, shared-1) must still backfill its title.
+      const resB1 = syncSessions({
+        map: reloaded,
+        agent: agentB,
+        directory: '/w1',
+        sessions: [{ sessionId: 'shared-1', cwd: '/w1', title: 'Agent B live chat', updatedAt: '2026-12-29T00:00:00Z' }],
+      });
+      expect(resB1.updated).toBe(1);
+      expect(resB1.skipped).toBe(0);
+
+      // Different directory (agentA, /w2, shared-1) must remain unchanged (not deleted).
+      const resA2 = syncSessions({
+        map: reloaded,
+        agent: agentA,
+        directory: '/w2',
+        sessions: [{ sessionId: 'shared-1', cwd: '/w2', title: 'Agent A w2', updatedAt: '2026-12-29T00:00:00Z' }],
+      });
+      expect(resA2.unchanged).toBe(1);
+      expect(resA2.skipped).toBe(0);
+    } finally {
+      if (prev === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+      else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = prev;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('skips an existing entry when its visible id or scoped alias has a newer tombstone, but allows re-opened live entries', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oac-sync-fresh-'));
+    const prev = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = join(dir, 'sessions.json');
+    try {
+      const aliasStale = importedVisibleId(sample, '/w', 'acp-stale');
+      const aliasReopened = importedVisibleId(sample, '/w', 'acp-reopened');
+      // 1) Existing untitled entry whose scoped alias tombstone is >= entry.updatedAt -> skip:deleted.
+      writeFileSync(
+        join(dir, 'sessions.json'),
+        JSON.stringify({
+          ses_stale: {
+            acpSessionId: 'acp-stale',
+            directory: '/w',
+            agent: sample,
+            updatedAt: now - 5_000,
+          },
+          __tombstones: {
+            [aliasStale]: now - 1_000,
+          },
+        }),
+      );
+      const map1 = new SessionMap(() => {});
+      const res1 = syncSessions({
+        map: map1,
+        agent: sample,
+        directory: '/w',
+        now,
+        sessions: [{ sessionId: 'acp-stale', cwd: '/w', title: 'Deleted remotely', updatedAt: '2026-12-29T00:00:00Z' }],
+      });
+      expect(res1.updated).toBe(0);
+      expect(res1.skipped).toBe(1);
+      expect(res1.entries[0]?.reason).toBe('deleted');
+      expect(map1.entries().find(([id]) => id === 'ses_stale')?.[1].title).toBeUndefined();
+
+      // 2) Session deleted then re-opened via remember() under a new visible id -> updated, not deleted.
+      const map2 = new SessionMap(() => {});
+      map2.remember('ses_old', 'acp-reopened', '/w', 'Old', sample, true);
+      map2.forget('ses_old', 'acp-reopened', aliasReopened);
+      map2.flush();
+      map2.remember('ses_new', 'acp-reopened', '/w', undefined, sample, true);
+      map2.flush();
+
+      const reloaded = new SessionMap(() => {});
+      const res2 = syncSessions({
+        map: reloaded,
+        agent: sample,
+        directory: '/w',
+        sessions: [{ sessionId: 'acp-reopened', cwd: '/w', title: 'Recovered Title', updatedAt: '2026-12-29T00:00:00Z' }],
+      });
+      expect(res2.updated).toBe(1);
+      expect(res2.skipped).toBe(0);
+      expect(reloaded.entries().find(([id]) => id === 'ses_new')?.[1].title).toBe('Recovered Title');
+    } finally {
+      if (prev === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+      else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = prev;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reports collision rather than deleted when a live occupant holds the alias alongside an older tombstone', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oac-sync-col-'));
+    const prev = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = join(dir, 'sessions.json');
+    try {
+      const alias = importedVisibleId(sample, '/w', 'incoming');
+      writeFileSync(
+        join(dir, 'sessions.json'),
+        JSON.stringify({
+          [alias]: {
+            acpSessionId: 'occupant',
+            directory: '/w',
+            title: 'Live occupant',
+            agent: sample,
+            updatedAt: now - 1_000,
+          },
+          __tombstones: {
+            [alias]: now - 5_000,
+          },
+        }),
+      );
+      const map = new SessionMap(() => {});
+      const res = syncSessions({
+        map,
+        agent: sample,
+        directory: '/w',
+        now,
+        sessions: [{ sessionId: 'incoming', cwd: '/w', title: 'Incoming', updatedAt: '2026-12-29T00:00:00Z' }],
+      });
+      expect(res.imported).toBe(0);
+      expect(res.skipped).toBe(1);
+      expect(res.entries[0]?.reason).toBe('collision');
+    } finally {
+      if (prev === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+      else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = prev;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -11,17 +11,19 @@
  * `--limit`/`--offset` page it; `--json` gives the raw rows.
  */
 
-import { createHash } from 'node:crypto';
-import { realpathSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 
 import {
   agentBindingKey,
   agentBindingLabel,
+  canonicalDirectory,
+  importedVisibleId,
   SessionMap,
   type AgentBinding,
   type SessionMapEntry,
 } from './session-map.js';
+
+export { importedVisibleId };
 
 /** The session's agent as one line, which is what both the table and the filter compare. */
 const agentOf = (entry: SessionMapEntry): string | undefined =>
@@ -314,26 +316,6 @@ function parseRemoteUpdatedAt(value: string | null | undefined): number | undefi
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
-function canonicalDirectory(dir: string): string {
-  const resolved = resolve(dir);
-  const normalize = (p: string) =>
-    process.platform === 'win32' ? p.replace(/^[a-z]:/, (d) => d.toUpperCase()) : p;
-  try {
-    return normalize(realpathSync(resolved));
-  } catch {
-    return normalize(resolved);
-  }
-}
-
-/** Deterministic `ses_acp_…` alias scoped to (agent, canonical directory, acpSessionId). */
-export function importedVisibleId(agent: AgentBinding, directory: string, acpSessionId: string): string {
-  const key = agentBindingKey(agent);
-  const canonical = canonicalDirectory(directory);
-  const slug = acpSessionId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 24) || 'session';
-  const hash = createHash('sha256').update(`${key}\0${canonical}\0${acpSessionId}`).digest('hex').slice(0, 8);
-  return `ses_acp_${slug}_${hash}`;
-}
-
 function findExistingEntry(
   entries: ReadonlyArray<[string, SessionMapEntry]>,
   agentKey: string,
@@ -360,7 +342,8 @@ function findExistingEntry(
  * Skips untitled entries (preventing empty agent shells from polluting the map),
  * deduplicates remote entries before `--limit`, preserves existing titles and `updatedAt`
  * timestamps (never disturbing `-c` ranking; undated new rows use `updatedAt: 0`), and
- * skips unexpired tombstoned aliases.
+ * skips rows whose visible id or scoped `(agent, directory, acpSessionId)` alias has an
+ * active tombstone at least as new as any existing entry.
  */
 export function syncSessions(options: SessionSyncOptions): SessionSyncResult {
   const { map, agent, directory, sessions, dryRun = false, match, exclude, limit } = options;
@@ -439,26 +422,28 @@ export function syncSessions(options: SessionSyncOptions): SessionSyncResult {
   let imported = 0;
   let updated = 0;
   let unchanged = 0;
-  const matchedVisibleIds = new Set<string>();
-  const claimedVisibleIds = new Set<string>();
+  const claimedVisibleIds = new Set(existingEntries.map(([id]) => id));
 
   for (const c of selected) {
     const existing = findExistingEntry(existingEntries, agentKey, c.acpSessionId, c.directory);
+    const alias = importedVisibleId(agent, c.directory, c.acpSessionId);
     if (existing) {
       const [visibleId, entry] = existing;
-      if (matchedVisibleIds.has(visibleId)) {
-        unchanged += 1;
+      if (
+        map.isTombstoned(visibleId, now, entry.updatedAt) ||
+        map.isTombstoned(alias, now, entry.updatedAt)
+      ) {
         items.push({
-          status: 'unchanged',
+          status: 'skipped',
+          reason: 'deleted',
           id: visibleId,
           acpSessionId: c.acpSessionId,
-          directory: entry.directory ?? c.directory,
-          title: entry.title ?? c.title,
-          updatedAt: entry.updatedAt,
+          directory: c.directory,
+          title: c.title,
+          ...(c.updatedAt !== undefined ? { updatedAt: c.updatedAt } : {}),
         });
         continue;
       }
-      matchedVisibleIds.add(visibleId);
       if (!entry.title && c.title) {
         if (!dryRun) {
           map.rememberImported(visibleId, {
@@ -492,18 +477,17 @@ export function syncSessions(options: SessionSyncOptions): SessionSyncResult {
       continue;
     }
 
-    const visibleId = importedVisibleId(agent, c.directory, c.acpSessionId);
     // ★ `importedVisibleId` ends in an 8-hex (32-bit) hash, so a collision between two different
     // sessions is astronomically unlikely — but if it happens, NEVER clobber the occupant. Skip
     // this remote row and say why (a silent refusal inside `rememberImported` would still be
-    // counted as "imported"). `findExistingEntry` did not match, so any row already sitting on
-    // this alias belongs to another session/agent/directory; `claimedVisibleIds` catches a
-    // collision between two rows of the SAME batch (the map snapshot predates the writes).
-    if (claimedVisibleIds.has(visibleId) || existingEntries.some(([id]) => id === visibleId)) {
+    // counted as "imported"). `claimedVisibleIds` is seeded with every existing map id and tracks
+    // aliases claimed earlier in this batch, so it catches both existing-map and same-batch
+    // collisions before checking tombstones.
+    if (claimedVisibleIds.has(alias)) {
       items.push({
         status: 'skipped',
         reason: 'collision',
-        id: visibleId,
+        id: alias,
         acpSessionId: c.acpSessionId,
         directory: c.directory,
         title: c.title,
@@ -511,11 +495,11 @@ export function syncSessions(options: SessionSyncOptions): SessionSyncResult {
       });
       continue;
     }
-    if (map.isTombstoned(visibleId, now)) {
+    if (map.isTombstoned(alias, now)) {
       items.push({
         status: 'skipped',
         reason: 'deleted',
-        id: visibleId,
+        id: alias,
         acpSessionId: c.acpSessionId,
         directory: c.directory,
         title: c.title,
@@ -526,9 +510,9 @@ export function syncSessions(options: SessionSyncOptions): SessionSyncResult {
     // Use 0 (unknown) rather than `now` when the agent omitted updatedAt, so undated old
     // conversations never jump ahead of actively used sessions in `-c` / `/resume`.
     const stamp = c.updatedAt ?? 0;
-    claimedVisibleIds.add(visibleId);
+    claimedVisibleIds.add(alias);
     if (!dryRun) {
-      map.rememberImported(visibleId, {
+      map.rememberImported(alias, {
         acpSessionId: c.acpSessionId,
         directory: c.directory,
         title: c.title,
@@ -539,7 +523,7 @@ export function syncSessions(options: SessionSyncOptions): SessionSyncResult {
     imported += 1;
     items.push({
       status: 'imported',
-      id: visibleId,
+      id: alias,
       acpSessionId: c.acpSessionId,
       directory: c.directory,
       title: c.title,

@@ -207,7 +207,9 @@ oc-acp-client service stop           # 停掉 service 和它里面的所有 agen
 `session sync` 是唯一按需读取 ACP `session/list` 的入口：有些 agent（如 `dsh`）会在里面列出内部/私有会话，
 所以 `GET /api/session` 保持只读 session map，导入必须显式执行。`--match` / `--exclude` 是对标题的
 **大小写不敏感**正则；远端行缺 `cwd` 时按目标 `--directory`（默认当前目录）对待；`--dry-run` 只预览
-不落盘；远端的 `updatedAt` 会保留（缺失记 `0`），避免没有时间戳的旧会话在 `-c` 里排到最近会话前面。
+不落盘；远端的 `updatedAt` 会保留（缺失记 `0`），避免没有时间戳的旧会话在 `-c` 里排到最近会话前面；
+在 TUI 删除会话会记录按 `(agent, directory, sessionId)` 隔离的 30 天 tombstone，后续 `session sync`
+会跳过它且不影响其他 agent 或目录（重新打开该会话会清除 tombstone）。
 
 ## 已实测的平台与版本
 

@@ -14,9 +14,10 @@
  * Hence this map: ids, directories and optional agent titles only; never message content or
  * credentials. It is read once and rewritten on change. `OPENCODE_ACP_CLIENT_SESSION_MAP` relocates it.
  */
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 
 import { agentCommandKey } from './agent-identity.js';
 
@@ -182,11 +183,33 @@ export function sessionMapPath(): string {
   return join(homedir(), '.opencode-acp-client', 'sessions.json');
 }
 
+/** Canonical directory path (resolving symlinks and normalizing Windows drive letters). */
+export function canonicalDirectory(dir: string): string {
+  const resolved = resolve(dir);
+  const normalize = (p: string) =>
+    process.platform === 'win32' ? p.replace(/^[a-z]:/, (d) => d.toUpperCase()) : p;
+  try {
+    return normalize(realpathSync(resolved));
+  } catch {
+    return normalize(resolved);
+  }
+}
+
+/** Deterministic `ses_acp_…` alias scoped to (agent, canonical directory, acpSessionId). */
+export function importedVisibleId(agent: AgentBinding, directory: string, acpSessionId: string): string {
+  const key = agentBindingKey(agent);
+  const canonical = canonicalDirectory(directory);
+  const slug = acpSessionId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 24) || 'session';
+  const hash = createHash('sha256').update(`${key}\0${canonical}\0${acpSessionId}`).digest('hex').slice(0, 8);
+  return `ses_acp_${slug}_${hash}`;
+}
+
 export class SessionMap {
   /** Backing file path, pinned at construction so later env changes cannot redirect flushes across maps. */
   readonly path = sessionMapPath();
   private data: SessionMapData | undefined;
   private tombstones = new Map<string, number>();
+  private clearedTombstones = new Map<string, number>();
   private dirty = false;
 
   constructor(private readonly log: (line: string) => void) {}
@@ -435,6 +458,7 @@ export class SessionMap {
   ): void {
     const data = this.load();
     const existing = data[visibleId];
+    const nextDirectory = directory ?? existing?.directory;
     const nextTitle = title?.trim() || existing?.title;
     const nextMode = mode?.trim() || existing?.mode;
     const nextModel = normalizeMapModel(model ?? existing?.model);
@@ -448,7 +472,7 @@ export class SessionMap {
     if (
       existing &&
       existing.acpSessionId === acpSessionId &&
-      existing.directory === directory &&
+      existing.directory === nextDirectory &&
       existing.title === nextTitle &&
       existing.mode === nextMode &&
       sameModel &&
@@ -457,35 +481,58 @@ export class SessionMap {
       // Nothing to write but recency: a prompt still means "this is the conversation I am
       // working in", so it must move the row to the top of `-c`'s ranking.
       if (used) {
-        existing.updatedAt = Date.now();
+        const now = Date.now();
+        existing.updatedAt = now;
+        this.clearTombstone(visibleId, now);
+        if (nextAgent && nextDirectory) {
+          this.clearTombstone(importedVisibleId(nextAgent, nextDirectory, acpSessionId), now);
+        }
         this.dirty = true;
       }
       return;
     }
+    const now = Date.now();
+    const nextUpdatedAt = used || existing === undefined ? now : existing.updatedAt;
     data[visibleId] = {
       acpSessionId,
       // First sighting only: a later metadata write must not restamp it.
-      createdAt: existing?.createdAt ?? Date.now(),
-      ...(directory ? { directory } : {}),
+      createdAt: existing?.createdAt ?? now,
+      ...(nextDirectory ? { directory: nextDirectory } : {}),
       ...(nextTitle ? { title: nextTitle } : {}),
       ...(nextMode ? { mode: nextMode } : {}),
       ...(nextModel ? { model: nextModel } : {}),
       ...(nextAgent ? { agent: nextAgent } : {}),
       // A NEW row has no earlier stamp to keep, so it takes one even for metadata: the cap
       // (`MAX_ENTRIES`, sorted by `updatedAt`) needs every row dated.
-      updatedAt: used || existing === undefined ? Date.now() : existing.updatedAt,
+      updatedAt: nextUpdatedAt,
     };
-    // Remembering an id cancels its tombstone (an adopted session can be re-added).
-    this.tombstones.delete(visibleId);
+    // Stamp tombstone clears with `nextUpdatedAt` (not `now`) so new rows and active prompts
+    // (`used = true`) clear older tombstones, while stale metadata-only writes on an existing row
+    // cannot override a newer concurrent deletion from another bridge.
+    this.clearTombstone(visibleId, nextUpdatedAt);
+    if (nextAgent && nextDirectory) {
+      this.clearTombstone(importedVisibleId(nextAgent, nextDirectory, acpSessionId), nextUpdatedAt);
+    }
     this.dirty = true;
   }
 
-  /** True when this visible id has an unexpired tombstone and has not been re-created. */
-  isTombstoned(visibleId: string, now = Date.now()): boolean {
-    this.load();
+  private clearTombstone(id: string, at: number): void {
+    this.tombstones.delete(id);
+    const prev = this.clearedTombstones.get(id);
+    if (prev === undefined || at > prev) this.clearedTombstones.set(id, at);
+  }
+
+  /**
+   * True when this id has an unexpired tombstone that has not been superseded by a newer live
+   * entry (`entryUpdatedAt > tombstoneAt`, matching `readFromDisk` and `flush`).
+   */
+  isTombstoned(visibleId: string, now = Date.now(), entryUpdatedAt?: number): boolean {
+    const data = this.load();
     const at = this.tombstones.get(visibleId);
-    if (at === undefined) return false;
-    return at >= now - TOMBSTONE_TTL_MS;
+    if (at === undefined || at < now - TOMBSTONE_TTL_MS) return false;
+    const liveUpdatedAt = entryUpdatedAt ?? data[visibleId]?.updatedAt;
+    if (liveUpdatedAt !== undefined && liveUpdatedAt > at) return false;
+    return true;
   }
 
   /**
@@ -533,11 +580,13 @@ export class SessionMap {
   /** Forget a session the user deleted, so nothing can hand it back later. */
   forget(...ids: string[]): void {
     const data = this.load();
+    const now = Date.now();
     for (const id of ids) {
       if (id in data) delete data[id];
       // Record the deletion, not just the absence: another bridge may still hold a copy
       // that was loaded before this call, and its flush must not resurrect the id.
-      this.tombstones.set(id, Date.now());
+      this.clearedTombstones.delete(id);
+      this.tombstones.set(id, now);
       this.dirty = true;
     }
   }
@@ -579,6 +628,8 @@ export class SessionMap {
       // without tombstones also undid `forget`, which the adoption path uses.
       const disk = this.readFromDisk(path);
       for (const [id, at] of Object.entries(disk.tombstones)) {
+        const clearedAt = this.clearedTombstones.get(id);
+        if (clearedAt !== undefined && at <= clearedAt) continue;
         const mine = this.tombstones.get(id);
         if (mine === undefined || at > mine) this.tombstones.set(id, at);
       }
@@ -607,6 +658,7 @@ export class SessionMap {
       };
       writeFileSync(temporary, JSON.stringify(payload, null, 2), 'utf8');
       renameSync(temporary, path);
+      this.clearedTombstones.clear();
       this.dirty = false;
     } catch (error) {
       this.log(`[bridge] session map not written: ${String(error)}`);

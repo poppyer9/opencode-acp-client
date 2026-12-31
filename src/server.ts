@@ -141,6 +141,7 @@ import { BridgeState, type SessionRecord } from './state.js';
 import {
   agentBindingKey,
   agentBindingLabel,
+  importedVisibleId,
   normalizeVariant,
   SessionMap,
   type AgentBinding,
@@ -5975,14 +5976,30 @@ export class BridgeServer {
     const id = target.session.id;
     const agent = this.agents.get(id);
     // Same fallback the resume path uses: the ACP id, or ours if the agent never
-    // told us one.
-    const acpId = target.acpSessionId ?? id;
+    // told us one. Fall back to SessionMap when a pre-created resumed tab or failed restore
+    // has not bound `target.acpSessionId` in memory yet.
+    const mappedAcpId = target.acpSessionId ?? this.sessionMap.acpIdFor(id);
+    const acpId = mappedAcpId ?? id;
     // Remember that this one is gone. The client keeps its own list, and the adopt path
     // would otherwise hand the tab straight back, which makes deleting look broken.
     this.deletedSessions.add(id);
-    if (target.acpSessionId) this.deletedSessions.add(target.acpSessionId);
-    // And forget the pair, so the map cannot hand the deleted session back on a later run.
-    this.sessionMap.forget(id, ...(target.acpSessionId ? [target.acpSessionId] : []));
+    if (mappedAcpId) this.deletedSessions.add(mappedAcpId);
+    // And forget the pair (plus its scoped `session sync` alias), so neither the map nor
+    // `oc-acp-client session sync` can resurrect the deleted session on a later run without
+    // poisoning other agents or directories that happen to share the same raw ACP id.
+    const deletedDir =
+      target.directory ||
+      this.sessionMap.directoryFor(id) ||
+      target.session.directory ||
+      this.options.directory;
+    const deletedAgent = target.agent ?? this.sessionMap.agentFor(id) ?? this.agentBinding();
+    const scopedAlias =
+      mappedAcpId && deletedDir ? importedVisibleId(deletedAgent, deletedDir, mappedAcpId) : undefined;
+    this.sessionMap.forget(
+      id,
+      ...(mappedAcpId ? [mappedAcpId] : []),
+      ...(scopedAlias ? [scopedAlias] : []),
+    );
     this.agents.delete(id);
     this.translators.delete(id);
     if (target.acpSessionId) this.acpRecords.delete(target.acpSessionId);

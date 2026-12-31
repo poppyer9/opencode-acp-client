@@ -5,7 +5,7 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { SessionMap } from '../src/session-map.js';
+import { importedVisibleId, SessionMap } from '../src/session-map.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'oac-map-'));
 const mapPath = join(dir, 'sessions.json');
@@ -205,6 +205,119 @@ describe('recency for -c', () => {
       updatedAt: Date.now() - 10_000,
     });
     expect(reloaded.isTombstoned('ses_gone')).toBe(true);
+  });
+
+  it('treats a tombstone as inactive when a live entry is newer (entry.updatedAt > tombstoneAt)', () => {
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapPath;
+    const now = 1_750_000_000_000;
+    const agent = { command: 'dsh', args: [] };
+    writeFileSync(
+      mapPath,
+      JSON.stringify({
+        ses_reborn: {
+          acpSessionId: 'acp-reborn',
+          directory: '/w',
+          title: 'Reborn',
+          agent,
+          updatedAt: now - 1_000,
+        },
+        __tombstones: {
+          ses_reborn: now - 5_000,
+          ses_older: now - 2_000,
+        },
+      }),
+    );
+
+    const map = new SessionMap(() => {});
+    // Live entry updatedAt (now - 1000) is newer than tombstone (now - 5000).
+    expect(map.isTombstoned('ses_reborn', now)).toBe(false);
+    // Explicit entryUpdatedAt also honours freshness (used when checking a derived alias for an existing entry).
+    expect(map.isTombstoned('ses_older', now, now - 1_000)).toBe(false);
+    expect(map.isTombstoned('ses_older', now, now - 3_000)).toBe(true);
+  });
+
+  it('clears the derived importedVisibleId tombstone when remember() re-binds a session', () => {
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapPath;
+    const agent = { command: 'dsh', args: [] };
+    const alias = importedVisibleId(agent, '/w', 'acp-reopened');
+
+    const map = new SessionMap(() => {});
+    map.remember('ses_old', 'acp-reopened', '/w', 'Old', agent, true);
+    map.forget('ses_old', alias);
+    map.flush();
+
+    expect(map.isTombstoned(alias)).toBe(true);
+
+    // Re-opening the same (agent, directory, acpSessionId) under a fresh visible id cancels the scoped alias tombstone.
+    map.remember('ses_new', 'acp-reopened', '/w', undefined, agent, true);
+    map.flush();
+
+    const reloaded = new SessionMap(() => {});
+    expect(reloaded.isTombstoned(alias)).toBe(false);
+  });
+
+  it('does not let a metadata-only remember(used=false) resurrect a session deleted by another bridge', () => {
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapPath;
+    const agent = { command: 'dsh', args: [] };
+    const alias = importedVisibleId(agent, '/w', 'acp-concurrent');
+    const oldStamp = Date.now() - 5_000;
+    writeFileSync(
+      mapPath,
+      JSON.stringify({
+        ses_concurrent: {
+          acpSessionId: 'acp-concurrent',
+          directory: '/w',
+          title: 'Original',
+          agent,
+          updatedAt: oldStamp,
+        },
+      }),
+    );
+
+    const bridgeA = new SessionMap(() => {});
+    bridgeA.entries(); // load before bridgeB deletes
+
+    const bridgeB = new SessionMap(() => {});
+    bridgeB.forget('ses_concurrent', 'acp-concurrent', alias);
+    bridgeB.flush();
+
+    // Metadata-only write (used = false) keeps oldStamp (< bridgeB's tombstone) and must not resurrect it.
+    bridgeA.remember('ses_concurrent', 'acp-concurrent', '/w', 'Renamed by stale bridge', agent, false);
+    bridgeA.flush();
+
+    const reloaded = new SessionMap(() => {});
+    expect(reloaded.entries().find(([id]) => id === 'ses_concurrent')).toBeUndefined();
+    expect(reloaded.isTombstoned('ses_concurrent')).toBe(true);
+    expect(reloaded.isTombstoned(alias)).toBe(true);
+  });
+
+  it('preserves existing.directory and clears scoped alias tombstone when remember(used=true) omits directory', () => {
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapPath;
+    const agent = { command: 'dsh', args: [] };
+    const alias = importedVisibleId(agent, '/w', 'acp-omit-dir');
+    const now = Date.now();
+    writeFileSync(
+      mapPath,
+      JSON.stringify({
+        ses_omit: {
+          acpSessionId: 'acp-omit-dir',
+          directory: '/w',
+          agent,
+          updatedAt: now - 5_000,
+        },
+        __tombstones: {
+          [alias]: now - 1_000,
+        },
+      }),
+    );
+
+    const map = new SessionMap(() => {});
+    map.remember('ses_omit', 'acp-omit-dir', undefined, undefined, undefined, true);
+    map.flush();
+
+    const reloaded = new SessionMap(() => {});
+    expect(reloaded.directoryFor('ses_omit')).toBe('/w');
+    expect(reloaded.isTombstoned(alias)).toBe(false);
   });
 });
 
