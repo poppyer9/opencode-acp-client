@@ -3,7 +3,7 @@ import { removeDirSync } from './remove-dir.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   daemonsDir,
@@ -69,5 +69,18 @@ describe('the daemon registry', () => {
     expect(isAlive(-1)).toBe(false);
     expect(isAlive(Number.NaN)).toBe(false);
     expect(isAlive(process.pid)).toBe(true);
+  });
+
+  it('does not treat another user’s pid (EPERM) as our live daemon', () => {
+    // A process owned by another user (EPERM from kill(pid, 0)) can never be our
+    // user-scoped bridge/service — e.g. when a stale PID is reused by a root daemon after reboot.
+    const spy = vi.spyOn(process, 'kill').mockImplementation(() => {
+      throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+    });
+    try {
+      expect(isAlive(process.pid)).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

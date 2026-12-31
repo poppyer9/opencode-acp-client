@@ -1,4 +1,5 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,7 +8,7 @@ import { removeDirSync } from './remove-dir.js';
 
 import { parseArgs, prepareTuiEnv, resolveBridgePid } from '../src/index.js';
 import { Service } from '../src/service-server.js';
-import { findService, servicePath } from '../src/service.js';
+import { findLiveService, findService, findServiceStatus, servicePath } from '../src/service.js';
 
 /**
  * The service process: one process, one `BridgeServer` per agent, one port each.
@@ -297,5 +298,203 @@ describe('a bridge that misbehaves must not take the service with it', () => {
     }
     // And `service.json` is gone, so the next launch does not think a service is running.
     expect(findService()).toBeUndefined();
+  });
+});
+
+describe('stale service.json with a reused live pid', () => {
+  /** Reserve an unused localhost port and release it so connecting yields ECONNREFUSED. */
+  async function closedPort(): Promise<number> {
+    const server = createServer();
+    await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    await new Promise<void>((done) => server.close(() => done()));
+    return port;
+  }
+
+  it('returns the live service when /api/info answers with the registered pid', async () => {
+    const { url } = await startService();
+    const found = await findLiveService();
+    expect(found?.alive).toBe(true);
+    expect(found?.record.pid).toBe(process.pid);
+    expect(found?.record.url).toBe(url);
+  });
+
+  it('rejects and removes a stale service.json whose pid is alive but url refuses connections', async () => {
+    isolate();
+    const port = await closedPort();
+    writeFileSync(
+      servicePath(),
+      JSON.stringify({
+        id: 'stale-after-reboot',
+        version: '0.0.0-test',
+        url: `http://127.0.0.1:${port}`,
+        pid: process.pid,
+      }),
+    );
+
+    // PID-only lookup is fooled by the recycled PID; liveness-checked lookup is not.
+    expect(findService()?.record.pid).toBe(process.pid);
+    expect(await findLiveService()).toBeUndefined();
+    expect(findService()).toBeUndefined();
+  });
+
+  it('rejects and removes a stale service.json when /api/info answers with a different pid', async () => {
+    isolate();
+    const decoy = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ version: '0.0.0-test', pid: process.pid + 12345 }));
+    });
+    await new Promise<void>((done) => decoy.listen(0, '127.0.0.1', done));
+    try {
+      const addr = decoy.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      writeFileSync(
+        servicePath(),
+        JSON.stringify({
+          id: 'stale-wrong-pid',
+          version: '0.0.0-test',
+          url: `http://127.0.0.1:${port}`,
+          pid: process.pid,
+        }),
+      );
+
+      expect(await findLiveService()).toBeUndefined();
+      expect(findService()).toBeUndefined();
+    } finally {
+      await new Promise<void>((done) => decoy.close(() => done()));
+    }
+  });
+
+  it('preserves service.json when the /api/info probe times out transiently', async () => {
+    isolate();
+    const stalled = createServer((_req, _res) => {
+      // Intentionally never responds so AbortSignal.timeout fires.
+    });
+    await new Promise<void>((done) => stalled.listen(0, '127.0.0.1', done));
+    try {
+      const addr = stalled.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      writeFileSync(
+        servicePath(),
+        JSON.stringify({
+          id: 'busy-live-service',
+          version: '0.0.0-test',
+          url: `http://127.0.0.1:${port}`,
+          pid: process.pid,
+        }),
+      );
+
+      const status = await findServiceStatus(process.env, 100);
+      expect(status.status).toBe('timeout');
+      if (status.status === 'timeout') {
+        expect(status.entry.record.id).toBe('busy-live-service');
+      }
+      expect(await findLiveService(process.env, 100)).toBeUndefined();
+      // Registration must survive a transient timeout so a busy service is not orphaned.
+      expect(findService()?.record.id).toBe('busy-live-service');
+    } finally {
+      stalled.closeAllConnections();
+      await new Promise<void>((done) => stalled.close(() => done()));
+    }
+  });
+
+  it('rejects and removes a stale service.json on 3xx redirect or mismatched version', async () => {
+    isolate();
+    let mode: 'redirect' | 'version' | 'missing-version' = 'redirect';
+    const decoy = createServer((_req, res) => {
+      if (mode === 'redirect') {
+        res.writeHead(302, { location: '/other' });
+        res.end();
+        return;
+      }
+      if (mode === 'missing-version') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ pid: process.pid }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ version: '9.9.9-wrong', pid: process.pid }));
+    });
+    await new Promise<void>((done) => decoy.listen(0, '127.0.0.1', done));
+    try {
+      const addr = decoy.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      const write = (id: string) =>
+        writeFileSync(
+          servicePath(),
+          JSON.stringify({
+            id,
+            version: '0.0.0-test',
+            url: `http://127.0.0.1:${port}`,
+            pid: process.pid,
+          }),
+        );
+
+      write('stale-redirect');
+      expect((await findServiceStatus()).status).toBe('stale');
+      expect(findService()).toBeUndefined();
+
+      mode = 'version';
+      write('stale-version');
+      expect((await findServiceStatus()).status).toBe('stale');
+      expect(findService()).toBeUndefined();
+
+      // Missing/non-string body.version is stale even when record.version is omitted.
+      mode = 'missing-version';
+      writeFileSync(
+        servicePath(),
+        JSON.stringify({ id: 'no-record-ver', url: `http://127.0.0.1:${port}`, pid: process.pid }),
+      );
+      expect((await findServiceStatus()).status).toBe('stale');
+      expect(findService()).toBeUndefined();
+    } finally {
+      await new Promise<void>((done) => decoy.close(() => done()));
+    }
+  });
+
+  it('does not delete a replacement service.json whose id or version changed during a stale probe', async () => {
+    isolate();
+    let port = 0;
+    let replacement: { id: string; version: string } = { id: 'fresh-service-id', version: '0.0.0-test' };
+    const decoy = createServer((_req, res) => {
+      writeFileSync(
+        servicePath(),
+        JSON.stringify({
+          id: replacement.id,
+          version: replacement.version,
+          url: `http://127.0.0.1:${port}`,
+          pid: process.pid,
+        }),
+      );
+      res.writeHead(503);
+      res.end('stale');
+    });
+    await new Promise<void>((done) => decoy.listen(0, '127.0.0.1', done));
+    const addr = decoy.address();
+    port = typeof addr === 'object' && addr ? addr.port : 0;
+    try {
+      const seed = () =>
+        writeFileSync(
+          servicePath(),
+          JSON.stringify({
+            id: 'old-service-id',
+            version: '0.0.0-test',
+            url: `http://127.0.0.1:${port}`,
+            pid: process.pid,
+          }),
+        );
+
+      seed();
+      expect((await findServiceStatus()).status).toBe('stale');
+      expect(findService()?.record.id).toBe('fresh-service-id');
+
+      replacement = { id: 'old-service-id', version: '9.9.9-upgraded' };
+      seed();
+      expect((await findServiceStatus()).status).toBe('stale');
+      expect(findService()?.record.version).toBe('9.9.9-upgraded');
+    } finally {
+      await new Promise<void>((done) => decoy.close(() => done()));
+    }
   });
 });

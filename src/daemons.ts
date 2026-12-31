@@ -66,7 +66,10 @@ export function daemonsDir(env: NodeJS.ProcessEnv = process.env): string {
     : join(homedir(), '.opencode-acp-client', 'daemons');
 }
 
-/** Whether a pid exists. Signal 0 does the permission check and nothing else. */
+/**
+ * Whether a pid exists for this user. On Linux, zombies (`Z`) are treated as gone; `EPERM`
+ * returns `false` because our daemons always run under the current user.
+ */
 export function isAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   // ★ A zombie is not alive, and `kill(pid, 0)` says it is. On a container whose PID 1 does not
@@ -88,9 +91,10 @@ export function isAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch (err) {
-    // EPERM means it exists but belongs to someone else — still alive.
-    return (err as { code?: string }).code === 'EPERM';
+  } catch {
+    // EPERM means the PID exists but belongs to another user (e.g. a recycled PID after reboot);
+    // our daemons always run under the current user, so another user's process is never ours.
+    return false;
   }
 }
 

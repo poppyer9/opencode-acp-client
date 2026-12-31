@@ -37,7 +37,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 import { daemonsDir, isAlive, listDaemons, pruneDaemons, registerDaemon, unregisterDaemon } from './daemons.js';
-import { findService, serviceDir } from './service.js';
+import { serviceDir } from './service.js';
 import { agentBindingKey, agentBindingLabel, SessionMap, sessionMapPath } from './session-map.js';
 import { PACKAGE_NAME, PACKAGE_VERSION, planUpgrade, runUpgrade } from './upgrade.js';
 import { readServiceConfig } from './service-config.js';
@@ -2389,7 +2389,7 @@ async function runUpgradeCommand(args: ParsedArgs): Promise<void> {
  * see WHICH agents are being served and on what port, without reading `ps` output.
  */
 async function runServiceCommand(args: ParsedArgs): Promise<void> {
-  const { findService } = await import('./service.js');
+  const { findServiceStatus } = await import('./service.js');
   const { ensureService, stopService } = await import('./service-server.js');
   const action = args.serviceAction;
   if (!action) {
@@ -2417,8 +2417,10 @@ async function runServiceCommand(args: ParsedArgs): Promise<void> {
     // (`BridgeServer` records survive a shutdown and `#restoreAgents` re-attaches each on its recorded
     // port), so a TUI already on screen reconnects on its own. The previous version snapshotted and
     // re-requested the agents here; that raced the service's own restore (two bridges for one agent).
-    const running = findService();
-    if (running) await stopService(running.record, 'service restart');
+    const status = await findServiceStatus();
+    if (status.status === 'live' || status.status === 'timeout') {
+      await stopService(status.entry.record, 'service restart');
+    }
     const record = await ensureService({
       version: PACKAGE_VERSION,
       onLog: (line) => process.stderr.write(`  ${line.replace('[service] ', '')}\n`),
@@ -2436,12 +2438,14 @@ async function runServiceCommand(args: ParsedArgs): Promise<void> {
     process.stdout.write(`${record.url}\n`);
     return;
   }
-  const running = findService();
+  const status = await findServiceStatus();
   if (action === 'stop') {
-    if (!running) return;
-    await stopService(running.record, 'service stop');
+    if (status.status === 'live' || status.status === 'timeout') {
+      await stopService(status.entry.record, 'service stop');
+    }
     return;
   }
+  const running = status.status === 'live' ? status.entry : undefined;
   // status
   if (!running) {
     // ★ Upstream prints `stopped` and exits **0** (`service/status.ts`: `found?.url ?? "stopped"`).
@@ -2598,8 +2602,8 @@ function readSupervisedEndpoints(): Array<{
  * ★ Printed to stdout and NOT to a log. It is a credential for anything that can reach the port.
  */
 async function runPairCommand(args: ParsedArgs): Promise<void> {
-  const { findService } = await import('./service.js');
-  const running = findService();
+  const { findLiveService } = await import('./service.js');
+  const running = await findLiveService();
   if (!running) {
     throw new Error('no service is running; start one with `oc-acp-client service start`');
   }
@@ -2657,10 +2661,13 @@ async function runPairCommand(args: ParsedArgs): Promise<void> {
 
 async function runServiceMode(args: ParsedArgs): Promise<void> {
   const { Service } = await import('./service-server.js');
-  const { findService } = await import('./service.js');
-  const running = findService();
-  if (running && running.record.pid !== process.pid) {
-    process.stdout.write(`  a service is already running (pid ${running.record.pid})\n`);
+  const { findServiceStatus } = await import('./service.js');
+  const status = await findServiceStatus();
+  if (
+    (status.status === 'live' || status.status === 'timeout') &&
+    status.entry.record.pid !== process.pid
+  ) {
+    process.stdout.write(`  a service is already running (pid ${status.entry.record.pid})\n`);
     return;
   }
   // ★ `service set password` wins, then `--web-password`, then the environment, then a fresh one.
@@ -3083,8 +3090,8 @@ async function attachThroughService(
   // `service set disabled true` means "I manage the service myself": a launch must not start one.
   {
     const { readServiceConfig } = await import('./service-config.js');
-    const { findService } = await import('./service.js');
-    if (readServiceConfig().disabled && !findService()) {
+    const { findLiveService } = await import('./service.js');
+    if (readServiceConfig().disabled && !(await findLiveService())) {
       throw new Error(
         'the background service is disabled (`service set disabled true`).\n' +
           '  Start it explicitly with `oc-acp-client service start`, or `oc-acp-client service unset disabled`.',
@@ -3289,11 +3296,11 @@ async function runServiceConfigCommand(invocation: ServiceConfigInvocation): Pro
   const { runUpstreamServiceConfig } = await import('./upstream-service.js');
 
   const stopForSetting = async (): Promise<void> => {
-    const { findService } = await import('./service.js');
-    const running = findService();
-    if (!running) return;
+    const { findServiceStatus } = await import('./service.js');
+    const status = await findServiceStatus();
+    if (status.status !== 'live' && status.status !== 'timeout') return;
     const { stopService } = await import('./service-server.js');
-    await stopService(running.record, 'a setting changed');
+    await stopService(status.entry.record, 'a setting changed');
     process.stderr.write('  the running service was stopped; the new setting applies on the next start\n');
   };
 
@@ -3623,13 +3630,14 @@ async function main(options: { attachTo?: string; attachPid?: number } = {}): Pr
 
   const resolveHelper = async (): Promise<string | undefined> => {
 
-  const { findService, requestWebHelper } = await import('./service.js');
+  const { findLiveService, requestWebHelper } = await import('./service.js');
   // ★ A foreground `serve` / `--standalone` is ITS OWN server. Asking a background service for
   // its helper made the helper belong to a different state/profile — measured in the `cd` TUI
   // mode: the owner's long-running service answered fs/list with a stale-secret 401 and directory
   // completion said "Could not search directories". Only a launcher that attaches to the service
   // may ask it for the helper.
-  const service = args.serveCommand || args.standalone || args.noService ? undefined : findService();
+  const service =
+    args.serveCommand || args.standalone || args.noService ? undefined : await findLiveService();
   if (service) {
     const helper = await requestWebHelper(service.record);
     // The helper requires Basic auth for `/api/*`; the service keeps its password in a

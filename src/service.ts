@@ -87,11 +87,11 @@ export function servicePath(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 /**
- * The running service, or `undefined`.
+ * Synchronous PID-only lookup of `service.json`, or `undefined`.
  *
- * ★ A record whose pid is gone is removed rather than reported: the service is a single long
- * lived process and its file is the only trace of it, so a stale file is exactly the "it died
- * without cleaning up" signal. Anything reading this can therefore trust a non-undefined answer.
+ * ★ A record whose pid is gone is removed rather than reported. Because PIDs can be reused by
+ * another process after a reboot, callers that need to be sure a live service is actually
+ * listening at `record.url` should use `findLiveService()`.
  */
 export function findService(env: NodeJS.ProcessEnv = process.env): ServiceEntry | undefined {
   const file = servicePath(env);
@@ -110,6 +110,99 @@ export function findService(env: NodeJS.ProcessEnv = process.env): ServiceEntry 
     return undefined;
   }
   return { record, alive: true, file };
+}
+
+type ProbeOutcome = 'live' | 'stale' | 'timeout';
+
+export type ServiceStatus =
+  | { status: 'live' | 'timeout'; entry: ServiceEntry }
+  | { status: 'missing' | 'stale' };
+
+/** Compare the identity fields of two service registrations (matching upstream `same2`). */
+export function isSameServiceRecord(a: Partial<ServiceRecord>, b: Partial<ServiceRecord>): boolean {
+  return a.id === b.id && a.version === b.version && a.url === b.url && a.pid === b.pid;
+}
+
+async function probeService(record: ServiceRecord, timeoutMs: number): Promise<ProbeOutcome> {
+  if (!record.url) return 'stale';
+  const signal = AbortSignal.timeout(timeoutMs);
+  try {
+    const headers: Record<string, string> = {};
+    if (record.password) {
+      headers['authorization'] =
+        'Basic ' + Buffer.from(`opencode:${record.password}`).toString('base64');
+    }
+    const response = await fetch(new URL('/api/info', record.url), {
+      headers,
+      signal,
+      redirect: 'manual',
+    });
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      return 'stale';
+    }
+    const body = (await response.json()) as { pid?: unknown; version?: unknown };
+    const pidOk =
+      typeof body?.pid === 'number' &&
+      Number.isInteger(body.pid) &&
+      body.pid >= 0 &&
+      body.pid === record.pid;
+    const versionOk =
+      typeof body?.version === 'string' &&
+      (record.version === undefined || body.version === record.version);
+    return pidOk && versionOk ? 'live' : 'stale';
+  } catch {
+    return signal.aborted ? 'timeout' : 'stale';
+  }
+}
+
+/**
+ * Inspect `service.json` and confirm whether a registered service actually answers `GET /api/info`
+ * with the same PID and version.
+ *
+ * ★ `kill(pid, 0)` alone cannot detect PID reuse after a reboot (or a dead/hung listener):
+ * a recycled PID belonging to another process of the same user passes `isAlive()`, which caused
+ * `serve --service` to exit 0 and livelock `@opencode/client/service`'s `Service.ensure()` for
+ * the full 120s timeout.
+ *
+ * Distinguishes `'missing'`, `'stale'` (definitive failure — removes the registration guarded by
+ * `id`, `version`, `url`, and `pid`), `{ status: 'timeout', entry }` (transient timeout — preserves
+ * `service.json` so a busy live service is not orphaned, while still letting `stop`/`restart`
+ * target a wedged service), and `{ status: 'live', entry }`.
+ */
+export async function findServiceStatus(
+  env: NodeJS.ProcessEnv = process.env,
+  timeoutMs = 2_000,
+): Promise<ServiceStatus> {
+  const entry = findService(env);
+  if (!entry) return { status: 'missing' };
+  const outcome = await probeService(entry.record, timeoutMs);
+  if (outcome === 'live') return { status: 'live', entry };
+  if (outcome === 'stale') {
+    try {
+      const current = JSON.parse(readFileSync(entry.file, 'utf8')) as Partial<ServiceRecord>;
+      if (isSameServiceRecord(current, entry.record)) {
+        rmSync(entry.file, { force: true });
+      }
+    } catch {
+      /* already removed or replaced */
+    }
+    return { status: 'stale' };
+  }
+  return { status: 'timeout', entry };
+}
+
+/**
+ * Find the running service and confirm it actually answers at its recorded URL with the same PID
+ * and version. Returns `undefined` for missing, stale (removed), or transiently timed-out
+ * registrations (preserved).
+ */
+export async function findLiveService(
+  env: NodeJS.ProcessEnv = process.env,
+  timeoutMs = 2_000,
+): Promise<ServiceEntry | undefined> {
+  const result = await findServiceStatus(env, timeoutMs);
+  return result.status === 'live' ? result.entry : undefined;
 }
 
 /** Write the record for THIS process. Called once by the service after it is listening. */

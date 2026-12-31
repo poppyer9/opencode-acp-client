@@ -1148,7 +1148,7 @@ export async function ensureService(options: {
   onLog?: (line: string) => void;
   timeoutMs?: number;
 }): Promise<ServiceRecord> {
-  const { findService, servicePath } = await import('./service.js');
+  const { findService, findServiceStatus, isSameServiceRecord, servicePath } = await import('./service.js');
   // ★ Upstream's own supervisor (`@opencode/client/service`, the promise entry): it spawns the
   // command, handles the contender/registration race, restarts on a version mismatch, and stops
   // with SIGTERM→SIGKILL. We only supply OUR command (`serve --service`), OUR registration path,
@@ -1165,10 +1165,32 @@ export async function ensureService(options: {
   // record. On Windows the record file is our single supervisor: reuse a live same-version record,
   // stop a different-version one, and spawn exactly one detached service ourselves.
   if (process.platform === 'win32') {
-    const existing = findService();
-    if (existing) {
-      if (existing.record.version === options.version) return existing.record;
-      await stopService(existing.record, 'version mismatch');
+    let status = await findServiceStatus();
+    // Retry transient timeouts up to 3 times per registration identity (matching upstream POSIX
+    // `Service.ensure`) instead of immediately spawning a duplicate that orphans a busy service.
+    let lastTimedOut = status.status === 'timeout' ? status.entry.record : undefined;
+    let attempts = status.status === 'timeout' ? 1 : 0;
+    while (status.status === 'timeout' && attempts < 3) {
+      await new Promise((done) => setTimeout(done, 250));
+      status = await findServiceStatus();
+      if (status.status === 'timeout') {
+        if (lastTimedOut && isSameServiceRecord(lastTimedOut, status.entry.record)) {
+          attempts += 1;
+        } else {
+          lastTimedOut = status.entry.record;
+          attempts = 1;
+        }
+      }
+    }
+    if (status.status === 'timeout') {
+      throw new Error(
+        'the existing background service timed out answering /api/info; refusing to spawn a duplicate. ' +
+          'Run `oc-acp-client service restart` if it is wedged.',
+      );
+    }
+    if (status.status === 'live') {
+      if (status.entry.record.version === options.version) return status.entry.record;
+      await stopService(status.entry.record, 'version mismatch');
     }
     const env = {
       ...process.env,
