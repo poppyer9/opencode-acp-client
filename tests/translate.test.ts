@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import type { BridgeEvent, Location, ToolPart } from '../src/contract.js';
+import { isRealModelRef, type BridgeEvent, type Location, type ToolPart } from '../src/contract.js';
 import { projectMessage } from '../src/project.js';
 import { BridgeState } from '../src/state.js';
 import { AcpTranslator, isPartialToolInput, mapToolStatus, toolOutput, withClientInputKey } from '../src/translate/events.js';
@@ -122,6 +122,99 @@ describe('AcpTranslator', () => {
     translator.apply(record, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'two' } });
     const next = [...events].reverse().find((e) => e.type === 'session.step.started');
     expect(next?.data).toMatchObject({ model: { id: 'model-1', providerID: 'fake' } });
+  });
+
+  it('snapshots the active model per assistant message across mid-turn and post-turn switches', () => {
+    const { translator, state, record, events } = harness();
+    // Turn 1 starts on model-1, switches session model to model-2 mid-turn before the first chunk.
+    record.model = { providerID: 'fake', modelID: 'model-1', variant: 'medium' };
+    const m1 = translator.beginTurn(record);
+    record.model = { providerID: 'fake', modelID: 'model-2', variant: 'high' };
+    translator.apply(record, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'turn 1' } });
+    translator.endTurn(record);
+
+    expect(state.getMessage(record, m1)?.model).toEqual({
+      providerID: 'fake',
+      modelID: 'model-1',
+      variant: 'medium',
+    });
+    const step1 = events.find(
+      (e) => e.type === 'session.step.started' && (e.data as { assistantMessageID?: string }).assistantMessageID === m1,
+    );
+    expect(step1?.data).toMatchObject({ model: { id: 'model-1', providerID: 'fake', variant: 'medium' } });
+
+    // Turn 2 starts on model-2 and stays on model-2.
+    const m2 = translator.beginTurn(record);
+    translator.apply(record, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'turn 2' } });
+    translator.endTurn(record);
+    expect(state.getMessage(record, m2)?.model).toEqual({
+      providerID: 'fake',
+      modelID: 'model-2',
+      variant: 'high',
+    });
+
+    // Turn 3 starts with no model yet; when model arrives before ensureStep, backfill it.
+    record.model = undefined;
+    const m3 = translator.beginTurn(record);
+    expect(state.getMessage(record, m3)?.model).toBeUndefined();
+    record.model = { providerID: 'fake', modelID: 'model-3' };
+    translator.apply(record, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'turn 3' } });
+    translator.endTurn(record);
+    expect(state.getMessage(record, m3)?.model).toEqual({ providerID: 'fake', modelID: 'model-3' });
+
+    // Turn 4 starts on the acp/default placeholder; it must not freeze the placeholder on the message.
+    record.model = { providerID: 'acp', modelID: 'default' };
+    const m4 = translator.beginTurn(record);
+    expect(state.getMessage(record, m4)?.model).toBeUndefined();
+    // If a real model arrives before ensureStep, backfill it.
+    record.model = { providerID: 'fake', modelID: 'model-4' };
+    translator.apply(record, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'turn 4' } });
+    translator.endTurn(record);
+    expect(state.getMessage(record, m4)?.model).toEqual({ providerID: 'fake', modelID: 'model-4' });
+
+    // Turn 5 starts without a model and receives a deferred mid-turn switch before ensureStep:
+    // ensureStep must not stamp the deferred next model onto the running turn or step.started.
+    record.model = undefined;
+    const m5 = translator.beginTurn(record);
+    record.model = { providerID: 'fake', modelID: 'model-5-next' };
+    record.pendingModel = { providerID: 'fake', modelID: 'model-5-next' };
+    translator.apply(record, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'turn 5' } });
+    translator.endTurn(record);
+    expect(state.getMessage(record, m5)?.model).toBeUndefined();
+    const step5 = events.find(
+      (e) => e.type === 'session.step.started' && (e.data as { assistantMessageID?: string }).assistantMessageID === m5,
+    );
+    expect(step5?.data).toMatchObject({ model: { id: 'unknown', providerID: 'acp' } });
+    record.pendingModel = undefined;
+
+    // Turn 6 starts while pendingModel is active: beginTurn must not freeze it either.
+    record.model = { providerID: 'fake', modelID: 'model-6-pending' };
+    record.pendingModel = { providerID: 'fake', modelID: 'model-6-pending' };
+    const m6 = translator.beginTurn(record);
+    expect(state.getMessage(record, m6)?.model).toBeUndefined();
+    record.pendingModel = undefined;
+
+    // Turn 7 normalizes variant whitespace and drops the 'default' sentinel.
+    record.model = { providerID: 'fake', modelID: 'model-7', variant: '  high  ' };
+    const m7 = translator.beginTurn(record);
+    expect(state.getMessage(record, m7)?.model).toEqual({
+      providerID: 'fake',
+      modelID: 'model-7',
+      variant: 'high',
+    });
+    record.model = { providerID: 'fake', modelID: 'model-7', variant: 'default' };
+    const m8 = translator.beginTurn(record);
+    expect(state.getMessage(record, m8)?.model).toEqual({
+      providerID: 'fake',
+      modelID: 'model-7',
+    });
+
+    // isRealModelRef trims whitespace and rejects untrimmed placeholders.
+    expect(isRealModelRef({ modelID: '  ' })).toBe(false);
+    expect(isRealModelRef({ providerID: 'acp', modelID: '  ' })).toBe(false);
+    expect(isRealModelRef({ providerID: 'acp', modelID: 'default ' })).toBe(false);
+    expect(isRealModelRef({ providerID: ' acp', modelID: 'default' })).toBe(false);
+    expect(isRealModelRef({ providerID: 'other', modelID: 'default' })).toBe(true);
   });
 
   it('turns an agent message chunk into a delta plus a part update', () => {

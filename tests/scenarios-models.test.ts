@@ -1163,3 +1163,80 @@ describe('bare-ID model resolution and dual-catalog deduplication', () => {
     }
   });
 });
+
+describe('per-message model history across switches', () => {
+  it('preserves Turn 1 model on /message, /message/:id, and /export after switching to model-2', async () => {
+    const url = await start('rich-turn', { FAKE_ACP_MODELS: '1' });
+    const session = await createSession(url);
+    await runTurn(url, session, 'turn one');
+
+    const switched = await fetch(`${url}/api/session/${session}/model`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: { providerID: 'fake', id: 'model-2' } }),
+    });
+    expect(switched.status).toBe(204);
+
+    await runTurn(url, session, 'turn two');
+
+    const listBody = (await (await fetch(`${url}/api/session/${session}/message`)).json()) as {
+      data: Array<{ id: string; type?: string; model?: { providerID?: string; id?: string } }>;
+    };
+    const assistants = listBody.data.filter((m) => m.type === 'assistant');
+    expect(assistants).toHaveLength(2);
+    // /message is newest-first: [turn 2, turn 1]
+    expect(assistants[0]?.model).toEqual({ providerID: 'fake', id: 'model-2' });
+    expect(assistants[1]?.model).toEqual({ providerID: 'fake', id: 'model-1' });
+
+    const single = (await (await fetch(`${url}/api/session/${session}/message/${assistants[1]!.id}`)).json()) as {
+      data: { model?: { providerID?: string; id?: string } };
+    };
+    expect(single.data.model).toEqual({ providerID: 'fake', id: 'model-1' });
+
+    const exported = (await (await fetch(`${url}/api/experimental/session/${session}/export`)).json()) as {
+      data: { messages: Array<{ type?: string; model?: { providerID?: string; id?: string } }> };
+    };
+    const exportedAssistants = exported.data.messages.filter((m) => m.type === 'assistant');
+    expect(exportedAssistants.map((m) => m.model)).toEqual([
+      { providerID: 'fake', id: 'model-1' },
+      { providerID: 'fake', id: 'model-2' },
+    ]);
+  });
+
+  it('does not freeze a refused deferred mid-turn model switch onto the next turn', async () => {
+    const url = await start('slow', {
+      FAKE_ACP_MODELS: '1',
+      FAKE_ACP_SET_CONFIG_FAILS: '1',
+      FAKE_ACP_DELAY_MS: '500',
+    });
+    const session = await createSession(url);
+    // Prime turn 1 on model-1 so reportedModelFor(record) is established.
+    await runTurn(url, session, 'turn one');
+
+    // Start turn 2, then queue a deferred mid-turn switch to model-2 that the agent will reject.
+    const turn2 = runTurn(url, session, 'turn two');
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    await fetch(`${url}/api/session/${session}/model`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: { providerID: 'fake', id: 'model-2' } }),
+    });
+    await turn2;
+
+    // Turn 3 reconciles the deferred switch, hits setConfig rejection, and must revert to model-1.
+    await runTurn(url, session, 'turn three');
+
+    const listBody = (await (await fetch(`${url}/api/session/${session}/message`)).json()) as {
+      data: Array<{ type?: string; model?: { providerID?: string; id?: string } }>;
+    };
+    const assistants = listBody.data.filter((m) => m.type === 'assistant');
+    expect(assistants).toHaveLength(3);
+    expect(assistants.map((m) => m.model)).toEqual([
+      { providerID: 'fake', id: 'model-1' },
+      { providerID: 'fake', id: 'model-1' },
+      { providerID: 'fake', id: 'model-1' },
+    ]);
+    expect(logs.some((line) => line.includes('deferring fake/model-2'))).toBe(true);
+    expect(logs.some((line) => line.includes("could not reconcile model 'fake/model-2'"))).toBe(true);
+  });
+});

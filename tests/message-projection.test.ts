@@ -292,4 +292,17 @@ describe('projectMessage', () => {
       expect(row).not.toHaveProperty('native');
     }
   });
+
+  it('prefers per-message model over context.model when projecting assistant turns', () => {
+    const stored = message('assistant', {
+      model: { providerID: 'fake', modelID: 'model-1', variant: 'high' },
+    });
+    const switchedContext = { agent: 'fake-acp', model: { providerID: 'fake', modelID: 'model-2' } };
+    const projected = projectMessage(stored, [text('turn 1')], switchedContext);
+    expect(projected.model).toEqual({ id: 'model-1', providerID: 'fake' });
+
+    // Without per-message model, fall back to context.model.
+    const legacy = projectMessage(message('assistant'), [text('legacy')], switchedContext);
+    expect(legacy.model).toEqual({ id: 'model-2', providerID: 'fake' });
+  });
 });

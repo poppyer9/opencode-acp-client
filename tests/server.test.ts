@@ -1292,6 +1292,7 @@ describe('child SessionRecords and single AcpClient router (opencode/session/chi
     const logs: string[] = [];
     const { url, server } = await start(
       {
+        FAKE_ACP_MODELS: '1',
         FAKE_ACP_SUBAGENT: 'dsh',
         FAKE_ACP_CAPS_CHILD_UPDATES: '1',
         FAKE_ACP_CHILD_UPDATES: '1',
@@ -1311,13 +1312,20 @@ describe('child SessionRecords and single AcpClient router (opencode/session/chi
 
       // Child session must appear under ?parentID=<parentId>, never under ?parentID=null, and never in SessionMap.
       const childList = (await (await fetch(`${url}/api/session?parentID=${parentId}`)).json()) as {
-        data: Array<{ id: string; parentID?: string; acpSessionId?: string; title?: string }>;
+        data: Array<{
+          id: string;
+          parentID?: string;
+          acpSessionId?: string;
+          title?: string;
+          model?: { id?: string; providerID?: string };
+        }>;
       };
       expect(childList.data).toHaveLength(1);
       const childInfo = childList.data[0]!;
       const childId = childInfo.id;
       expect(childInfo.parentID).toBe(parentId);
       expect(childInfo.acpSessionId).toBe('child-1');
+      expect(childInfo.model).toEqual({ id: 'model-1', providerID: 'fake' });
 
       const rootList = (await (await fetch(`${url}/api/session?parentID=null&archived=false`)).json()) as {
         data: Array<{ id: string }>;

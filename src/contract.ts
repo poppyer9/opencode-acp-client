@@ -217,6 +217,41 @@ export interface UserFileAttachment {
   mention?: { start: number; end: number; text: string };
 }
 
+/** Placeholder provider id advertised before an ACP agent reports a real model catalog. */
+export const PLACEHOLDER_BACKEND = 'acp';
+
+/** Model reference stored on sessions and assistant messages. */
+export interface ModelRef {
+  providerID: string;
+  modelID: string;
+  variant?: string;
+}
+
+/** True when a model ref names a real model rather than empty/whitespace or the `acp/default` placeholder. */
+export function isRealModelRef(model: { providerID?: unknown; modelID?: unknown; id?: unknown }): boolean {
+  const id = (
+    typeof model.modelID === 'string' ? model.modelID : typeof model.id === 'string' ? model.id : ''
+  ).trim();
+  if (id === '') return false;
+  const provider = (typeof model.providerID === 'string' ? model.providerID : '').trim();
+  return !((provider === '' || provider === PLACEHOLDER_BACKEND) && id === 'default');
+}
+
+/** Clone the active real model from a session record, skipping placeholders and deferred switches. */
+export function snapshotActiveModel(record: {
+  model?: ModelRef;
+  pendingModel?: unknown;
+}): ModelRef | undefined {
+  if (!record.model || record.pendingModel || !isRealModelRef(record.model)) return undefined;
+  const rawVariant = typeof record.model.variant === 'string' ? record.model.variant.trim() : '';
+  const variant = rawVariant && rawVariant !== 'default' ? rawVariant : undefined;
+  return {
+    providerID: record.model.providerID,
+    modelID: record.model.modelID,
+    ...(variant ? { variant } : {}),
+  };
+}
+
 export interface Message {
   id: string;
   sessionID: string;
@@ -227,6 +262,8 @@ export interface Message {
   metadata?: Record<string, unknown>;
   parentID?: string;
   time: { created: number; completed?: number };
+  /** Model active for this assistant turn so later session model switches do not rewrite history. */
+  model?: ModelRef;
   cost?: number;
   /** Latest step context occupancy (or prompt billing tokens on pure prompt-dialect turns). */
   tokens?: TokenUsageInfo;

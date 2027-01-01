@@ -263,12 +263,13 @@ export function projectMessage(
     } as unknown as ProjectedMessage;
   }
 
+  const model = message.model ?? context.model;
   return {
     ...base,
     type: 'assistant',
     agent: context.agent,
-    model: context.model
-      ? { id: context.model.modelID, providerID: context.model.providerID }
+    model: model
+      ? { id: model.modelID, providerID: model.providerID }
       : // Nothing to name a model with; the client's lookup gives up either way,
         // but the reference still has to be well formed.
         { id: 'unknown', providerID: context.agent },

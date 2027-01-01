@@ -27,7 +27,7 @@
  */
 
 import type { BridgeEvent, Location, Part, Message, MessageNative, TokenUsageInfo } from '../contract.js';
-import { cloneMessageNative, cloneTokenUsage, EVENT } from '../contract.js';
+import { cloneMessageNative, cloneTokenUsage, EVENT, PLACEHOLDER_BACKEND, snapshotActiveModel } from '../contract.js';
 import type { BridgeState, SessionRecord } from '../state.js';
 import { UPDATE, type SessionUpdate } from '../acp/types.js';
 import {
@@ -467,11 +467,13 @@ export class AcpTranslator {
     record.interruptRequested = false;
     delete record.session.outcome;
     const messageId = this.state.newId('msg');
+    const model = snapshotActiveModel(record);
     const message: Message = {
       id: messageId,
       sessionID: record.session.id,
       role: 'assistant',
       time: { created: Date.now() },
+      ...(model ? { model } : {}),
     };
     this.state.addMessage(record, message);
     this.lastMessage.delete(record.session.id);
@@ -511,10 +513,24 @@ export class AcpTranslator {
     return messageId;
   }
 
+  /** Snapshot the active confirmed model onto `messageId` after pre-prompt gates finish. */
+  snapshotTurnModel(record: SessionRecord, messageId: string): void {
+    const message = this.state.getMessage(record, messageId);
+    if (!message) return;
+    const model = snapshotActiveModel(record);
+    if (model) message.model = model;
+  }
+
   /** Emit `session.step.started` exactly once, immediately before the first part. */
   private ensureStep(record: SessionRecord, messageId: string): void {
     if (this.stepEmitted.has(messageId)) return;
     this.stepEmitted.add(messageId);
+    const message = this.state.getMessage(record, messageId);
+    if (message && !message.model) {
+      const snap = snapshotActiveModel(record);
+      if (snap) message.model = snap;
+    }
+    const model = message?.model ?? (record.pendingModel ? undefined : record.model);
     this.sink.emit({
       type: EVENT.stepStarted,
       data: {
@@ -522,13 +538,13 @@ export class AcpTranslator {
         assistantMessageID: messageId,
         agent: this.agentName,
         started: this.turnStartedAt.get(record.session.id) ?? Date.now(),
-        model: record.model
+        model: model
           ? {
-              id: record.model.modelID,
-              providerID: record.model.providerID,
-              ...(record.model.variant ? { variant: record.model.variant } : {}),
+              id: model.modelID,
+              providerID: model.providerID,
+              ...(model.variant ? { variant: model.variant } : {}),
             }
-          : { id: 'unknown', providerID: 'acp' },
+          : { id: 'unknown', providerID: PLACEHOLDER_BACKEND },
       },
       location: this.location,
     });
