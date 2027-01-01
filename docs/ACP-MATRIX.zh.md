@@ -305,8 +305,9 @@ return { title: `${ctx.name} ${title}` };      // fallbackInline
 两条规则是因为打破它们被实测抓到才写下的：
 
 - ★ **`kind: "other"` 是规范里"我无法分类"的明确表态。** 在这基础上把普通英语读进工具名，
-  让 `echo-open` 因为含 `open` 变成了 `read`。`other` 之下只信任**拼出动作**的名字，
-  `run`、`open`、`ls` 这类不算。
+  让 `echo-open` 因为含 `open` 变成了 `read`。`other` 之下只信任**拼出动作**的单 token 名字
+  （以及明确的 `Find files` / `List files` 和前面优先匹配的 `web search` / `apply patch`）；
+  多词自然语言标题（如 `Create options widget for news summary`）以及 `run`、`open`、`ls`、`create`、`save` 这类泛动词不算。
 - ★ **推断读的是 agent 的原始输入，不是归一化后的副本。** `withClientInputKey` 那时已经补过
   `path`/`command`，从它推断等于拿**我们自己编出来的字段**当证据 —— `{n: 1}` 被读成 `read` 就是这样。
 
@@ -323,12 +324,18 @@ return { title: `${ctx.name} ${title}` };      // fallbackInline
   当首个 `tool_call` 已包含多文件时，实时卡片直接以 `patch` 启动；若后续 `tool_call_update`
   补入更多文件，桥接状态与 `session/load` 回放同样会升级为 `patch`。
 
-推断**故意不碰**的两种情况：
+推断**故意不碰**的三种情况：
 
 - 管理其它 agent 或作业的工具（`list_agents`、`send_message`、`job_list`）保持原名：通用卡片才是
   对的渲染，它的名字只是恰好含了 `list` 这种词。
 - 名字在**第一次见到时**就固定。后续帧的 `title` 是工具的参数（`echo hello`），绝不能再改行名 ——
   曾经让它改过一次，结果 shell 卡片变成了未知工具。
+- 仅在**不会再有后续更新**时 —— 实时单帧即终态的 `tool_call`（`completed`/`failed`）或
+  `session/load` 回放收尾 —— 若专用卡片仍缺少必需字段（`pattern`、`url`、`query`、`path`、
+  `command`/`shellID`、`files`/`applied`/`patchText` 或 `id`/`name`），才退回报告的名字/标题，
+  由通用卡片展示标题和可展开输出，避免卡在 placeholder。流式调用以及带 diff 的 `edit`/`patch`
+  卡片不会被降级；若没有非空白且非原生卡片的候选名，则保留原推断名。降级后会重新执行通用长输入压缩，
+  避免超长字符串撑爆卡片标题。
 
 `tests/tool-names.test.ts` 把上面的实测逐条贴了进去，每家一条断言。以后遇到新词汇的适配器，
 有地方可以登记，而不是留一条会被忘掉的注释。

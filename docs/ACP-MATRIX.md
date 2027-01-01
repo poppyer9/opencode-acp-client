@@ -195,7 +195,10 @@ Two rules that exist because breaking them was measured:
 
 - ★ **`kind: "other"` is the spec's "I cannot classify this".** Reading generic English into a tool
   name on that basis turned `echo-open` into `read` because it contains `open`. With `other`, only a
-  name that spells out the act is trusted; `run`, `open`, `ls` and the like are not.
+  single-token name that spells out the act is trusted (plus explicit `Find files` / `List files`,
+  and the higher-priority `web search` / `apply patch` name routes above); multi-word prose titles
+  (e.g. `Create options widget for news summary`) and generic verbs like `run`, `open`, `ls`,
+  `create`, and `save` are not.
 - ★ **The inference reads the agent's input, not the normalised one.** `withClientInputKey` has
   already added a `path`/`command` by the time the normalised copy exists, so inferring from it read
   `{n: 1}` as `read` on the strength of a field we ourselves had invented.
@@ -217,13 +220,21 @@ Three name-based routes fire **before** the shape, because the shape cannot sett
   arrive on a later `tool_call_update`, the stored state and `session/load` replay upgrade to `patch`
   as well.
 
-Two things the inference deliberately does **not** touch:
+Three things the inference deliberately does **not** touch:
 
 - A tool that manages other agents or jobs (`list_agents`, `send_message`, `job_list`) keeps its
   name: the generic card is the right rendering, and its name merely contains a word like `list`.
 - The name is fixed at **first sighting**. A later frame's `title` is the tool's argument
   (`echo hello`) and must never rename the row — letting it do so once turned a shell card into an
   unknown tool.
+- Only when **no future update can arrive** — a live single-shot terminal `tool_call`
+  (`completed`/`failed`) or end-of-replay settlement in `session/load` — does a specialized card
+  still missing its required input/metadata (`pattern`, `url`, `query`, `path`, `command`/`shellID`,
+  `files`/`applied`/`patchText`, or `id`/`name`) fall back to the reported name/title so the
+  generic card renders its caption and expandable output instead of a stalled placeholder.
+  Streaming calls and diff-bearing `edit`/`patch` cards are never demoted, and when no non-blank,
+  non-native candidate exists, the inferred name stays unchanged. Demoted calls re-run generic long
+  input compaction so large strings do not flood the card caption.
 
 `tests/tool-names.test.ts` pastes the measurements above, one assertion per agent, so a new adapter
 with a new vocabulary has a place to be recorded instead of a comment to be forgotten.

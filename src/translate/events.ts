@@ -1418,8 +1418,22 @@ export class AcpTranslator {
       typeof childSubagentId === 'string'
         ? this.children.get(record.session.id)?.get(childSubagentId)
         : undefined;
-    const { name } = presentation;
     let normalized = presentation.normalizedInput;
+    // Only demote single-shot terminal calls: streaming tool calls may supply
+    // rawInput or diff blocks on a later tool_call_update, and OpenCode v2 locks
+    // the card component on tool.input.started.
+    const isSingleShotTerminal = !existing && (status === 'completed' || status === 'error');
+    const name = isSingleShotTerminal
+      ? fallbackToolNameForMissingCardInput(
+          presentation.name,
+          normalized,
+          presentation.metadata,
+          [reportedName, update['title']],
+        )
+      : presentation.name;
+    if (name !== presentation.name) {
+      normalized = compactLongGenericInput(name, normalized);
+    }
     if (childProgress) {
       const cardEntry = this.childCards.get(`${record.session.id}:${childProgress.childSessionId}`);
       const baseDesc =
@@ -2255,9 +2269,17 @@ export function inferToolName(reported: string, kind: unknown, input: unknown, c
   // refusing to read the name at all would leave its shell rows on the generic card.
   const directional =
     kind === undefined || kind === null || (typeof kind === 'string' && kind.toLowerCase() !== 'other');
+  // Multi-word prose titles (e.g. "Create options widget for news summary") under
+  // `kind: "other"` are human captions, not tool identifiers; keep only explicit
+  // file-finding names ("Find files", "List files").
+  const trimmed = words.trim();
+  if (!directional && /\s/.test(trimmed)) {
+    return /^(?:find|list)\s+files$/.test(trimmed) ? 'glob' : reported;
+  }
   // `\b` does not fire between `exec` and `_` (`exec_command`), so separators are explicit.
   if (/(^|[^a-z])(exec|shell|bash|command)([^a-z]|$)/.test(words)) return 'shell';
-  if (/(^|[^a-z])(write|writefile|create|save|overwrite)([^a-z]|$)/.test(words)) return 'write';
+  if (/(^|[^a-z])(write|writefile|overwrite)([^a-z]|$)/.test(words)) return 'write';
+  if (directional && /(^|[^a-z])(create|save)([^a-z]|$)/.test(words)) return 'write';
   if (/(^|[^a-z])(read|readfile)([^a-z]|$)/.test(words)) return 'read';
   if (!directional) {
     if (GLOB_NAME.test(words)) return 'glob';
@@ -2321,7 +2343,7 @@ const GENERIC_INPUT_PREVIEW_LIMIT = 120;
  * the TUI's summary ignores objects, while expanding the card renders the full value.
  * Known tools are untouched because their card renderers read those fields directly.
  */
-function compactLongGenericInput(name: string, input: unknown): unknown {
+export function compactLongGenericInput(name: string, input: unknown): unknown {
   if (NATIVE_TOOL_NAMES.has(name)) return input;
   if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
   const record = input as Record<string, unknown>;
@@ -2381,6 +2403,86 @@ export function resolveToolPresentation(options: {
     metadata: resolvedMeta.metadata,
     fileSource: resolvedMeta.fileSource,
   };
+}
+
+function nonEmptyString(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function nonEmptyArray(value: unknown): boolean {
+  return Array.isArray(value) && value.length > 0;
+}
+
+function isNativeCardName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return NATIVE_TOOL_NAMES.has(lower) || lower === 'apply_patch';
+}
+
+/**
+ * Whether a tool call has the input/metadata its specialized OpenCode v2 card needs
+ * to render instead of stalling on a placeholder spinner (e.g. `<Grep>` shows
+ * "Searching content…" forever when `input.pattern` is absent, even after completion).
+ */
+function hasRequiredToolCardInput(
+  toolName: string,
+  input: unknown,
+  metadata: Record<string, unknown> | undefined,
+): boolean {
+  const record =
+    input && typeof input === 'object' && !Array.isArray(input)
+      ? (input as Record<string, unknown>)
+      : undefined;
+  const meta = metadata ?? {};
+  switch (toolName.toLowerCase()) {
+    case 'grep':
+    case 'glob':
+      return nonEmptyString(record?.['pattern']);
+    case 'webfetch':
+      return nonEmptyString(record?.['url']);
+    case 'websearch':
+      return nonEmptyString(record?.['query']);
+    case 'read':
+    case 'write':
+      return nonEmptyString(record?.['path']);
+    case 'edit':
+      return nonEmptyString(record?.['path']) || nonEmptyArray(meta['files']);
+    case 'patch':
+    case 'apply_patch':
+      return (
+        nonEmptyString(record?.['patchText']) ||
+        nonEmptyArray(meta['files']) ||
+        nonEmptyArray(meta['applied'])
+      );
+    case 'shell':
+    case 'bash':
+      return nonEmptyString(record?.['command']) || nonEmptyString(meta['shellID']);
+    case 'skill':
+      return nonEmptyString(record?.['id']) || nonEmptyString(meta['name']);
+    default:
+      return true;
+  }
+}
+
+/**
+ * Fall back to the first non-blank, non-native candidate name when a finalized tool call
+ * lacks the field required by its inferred native card, so OpenCode v2 renders
+ * `<GenericTool>` (with expandable output) instead of a stalled placeholder.
+ * Returns `toolName` unchanged if no suitable candidate is available.
+ */
+export function fallbackToolNameForMissingCardInput(
+  toolName: string,
+  input: unknown,
+  metadata: Record<string, unknown> | undefined,
+  candidates: readonly unknown[],
+): string {
+  if (hasRequiredToolCardInput(toolName, input, metadata)) return toolName;
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string' || !nonEmptyString(candidate)) continue;
+    if (candidate !== toolName && !isNativeCardName(candidate)) {
+      return candidate;
+    }
+  }
+  return toolName;
 }
 
 /** The tool's category read off its argument names — the one signal that survives every adapter. */

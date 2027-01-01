@@ -611,4 +611,100 @@ describe('historyFromReplay tool normalization and diff parity', () => {
     });
     expect(withCap[1]!.tools![1]).toMatchObject({ callId: 'c-mgmt', name: 'manage_subagents' });
   });
+
+  it('falls back to reported title for replayed tool calls missing required card input while preserving diff edits', () => {
+    const entries = historyFromReplay([
+      u('user_message_chunk', { content: { type: 'text', text: 'replay' } }),
+      u('tool_call', {
+        toolCallId: 'c-search-1',
+        title: 'Found 3 memory results',
+        kind: 'search',
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: 'Query returned 3 memories' } }],
+      }),
+      u('tool_call', {
+        toolCallId: 'c-search-2',
+        title: 'Searching web',
+        kind: 'search',
+        status: 'in_progress',
+      }),
+      u('tool_call_update', {
+        toolCallId: 'c-search-2',
+        title: 'Found 8 web results',
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: '8 hits' } }],
+      }),
+      u('tool_call', {
+        toolCallId: 'c-search-named',
+        name: 'grep',
+        title: 'Found 2 memory hits',
+        kind: 'search',
+        status: 'completed',
+      }),
+      u('tool_call', {
+        toolCallId: 'c-edit-diff',
+        title: 'Editing a.ts',
+        kind: 'edit',
+        status: 'in_progress',
+      }),
+      u('tool_call_update', {
+        toolCallId: 'c-edit-diff',
+        status: 'completed',
+        content: [{ type: 'diff', path: 'a.ts', oldText: 'old', newText: 'new' }],
+      }),
+      u('tool_call', {
+        toolCallId: 'c-patch-diff',
+        name: 'apply_patch',
+        title: 'Patched two files',
+        kind: 'edit',
+        status: 'completed',
+        content: [
+          { type: 'diff', path: 'a.ts', oldText: 'a1', newText: 'a2' },
+          { type: 'diff', path: 'b.ts', oldText: 'b1', newText: 'b2' },
+        ],
+      }),
+      u('tool_call', {
+        toolCallId: 'c-blank-update',
+        title: 'Initial search',
+        kind: 'search',
+        status: 'in_progress',
+      }),
+      u('tool_call_update', {
+        toolCallId: 'c-blank-update',
+        title: '   ',
+        status: 'completed',
+      }),
+      u('tool_call', {
+        toolCallId: 'c-demote-long',
+        title: 'Memory search result',
+        kind: 'search',
+        status: 'completed',
+        rawInput: { note: 'Y'.repeat(500) },
+      }),
+    ]);
+
+    const tools = entries[1]!.tools!;
+    expect(tools.map((t) => t.name)).toEqual([
+      'Found 3 memory results',
+      'Found 8 web results',
+      'Found 2 memory hits',
+      'edit',
+      'patch',
+      'Initial search',
+      'Memory search result',
+    ]);
+    const demotedInput = tools[6]!.input as Record<string, unknown>;
+    expect((demotedInput['note'] as string).length).toBeLessThanOrEqual(120);
+    expect(demotedInput['noteFull']).toEqual({ text: 'Y'.repeat(500) });
+    const toolParts = entries[1]!.parts!.filter((p) => p.kind === 'tool');
+    expect(toolParts.map((p) => (p.kind === 'tool' ? p.name : ''))).toEqual([
+      'Found 3 memory results',
+      'Found 8 web results',
+      'Found 2 memory hits',
+      'edit',
+      'patch',
+      'Initial search',
+      'Memory search result',
+    ]);
+  });
 });

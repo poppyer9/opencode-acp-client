@@ -13,6 +13,8 @@
 import type { SessionUpdate } from './acp/types.js';
 import type { MetadataFileSource } from './translate/diffs.js';
 import {
+  compactLongGenericInput,
+  fallbackToolNameForMissingCardInput,
   hasDiffContent,
   isPartialToolInput,
   mergeToolInput,
@@ -115,6 +117,7 @@ interface ReplayToolTracker {
   kind: unknown;
   title: unknown;
   reportedName: string;
+  hasExplicitName: boolean;
   hasSubstantialInput: boolean;
   fileSource: MetadataFileSource;
 }
@@ -229,8 +232,8 @@ export function historyFromReplay(
         const kind = update['kind'];
         const title = update['title'];
         const reported = update['name'];
-        const reportedName =
-          typeof reported === 'string' && reported.length > 0 ? reported : String(title ?? kind ?? 'tool');
+        const hasExplicitName = typeof reported === 'string' && reported.length > 0;
+        const reportedName = hasExplicitName ? reported : String(title ?? kind ?? 'tool');
 
         const mergedInput = mergeToolInput(undefined, update['rawInput']);
         const substantial = (mergedInput !== undefined && !isPartialToolInput(mergedInput)) || hasDiffContent(update['content']);
@@ -262,6 +265,7 @@ export function historyFromReplay(
           kind,
           title,
           reportedName,
+          hasExplicitName,
           hasSubstantialInput: substantial,
           fileSource: presentation.fileSource,
         });
@@ -294,7 +298,9 @@ export function historyFromReplay(
         if (output !== undefined) tool.output = output;
 
         if (update['kind'] !== undefined) tracker.kind = update['kind'];
-        if (update['title'] !== undefined) tracker.title = update['title'];
+        if (typeof update['title'] === 'string' && update['title'].trim().length > 0) {
+          tracker.title = update['title'];
+        }
 
         tracker.rawInput = mergeToolInput(tracker.rawInput, update['rawInput']);
         const gotDiff = hasDiffContent(update['content']);
@@ -384,12 +390,35 @@ export function historyFromReplay(
 
   // A replay is historical: no live turn is running and no future tool_call_update will arrive,
   // so any tool call left open must settle as completed rather than spinning forever in the UI.
+  // Likewise, any specialized card still missing its required input/metadata falls back to the
+  // reported name/title so the generic card renders its title and expandable output.
   for (const entry of entries) {
     for (const tool of entry.tools ?? []) {
       if (!tool.completed) tool.completed = true;
-    }
-    for (const part of entry.parts ?? []) {
-      if (part.kind === 'tool' && !part.completed) part.completed = true;
+      const tracker = toolTrackers.get(tool.callId);
+      const candidates = tracker
+        ? tracker.hasExplicitName
+          ? [tracker.reportedName, tracker.title]
+          : [tracker.title, tracker.reportedName]
+        : [];
+      const nextName = fallbackToolNameForMissingCardInput(
+        tool.name,
+        tool.input,
+        tool.metadata,
+        candidates,
+      );
+      if (nextName !== tool.name) {
+        tool.name = nextName;
+        tool.input = compactLongGenericInput(nextName, tool.input);
+      }
+      const part = entry.parts?.find(
+        (p): p is Extract<HistoryPart, { kind: 'tool' }> => p.kind === 'tool' && p.callId === tool.callId,
+      );
+      if (part) {
+        part.completed = tool.completed;
+        part.name = tool.name;
+        part.input = tool.input;
+      }
     }
   }
 

@@ -84,6 +84,113 @@ describe('the tool-name fallback is upgradable', () => {
     });
     expect(toolName(state, record, messageId)).toEqual(['bash']);
   });
+
+  it('falls back to reported title on single-shot completed/failed tool_calls missing required card input', () => {
+    const { state, translator, record } = harness();
+    const messageId = translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'search-no-input',
+      title: 'Found 3 memory results for favorite songs',
+      kind: 'search',
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: 'Query "x" returned 3 memories' } }],
+    });
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'failed-named-grep',
+      name: 'grep',
+      title: 'Memory search failed',
+      kind: 'search',
+      status: 'failed',
+      rawOutput: { error: 'backend timeout' },
+    });
+    expect(toolName(state, record, messageId)).toEqual([
+      'Found 3 memory results for favorite songs',
+      'Memory search failed',
+    ]);
+  });
+
+  it('keeps specialized card on streaming tool_call without input and on single-shot diff edit/patch cards', () => {
+    const { state, translator, record } = harness();
+    const messageId = translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'stream-search',
+      title: 'Searching memory',
+      kind: 'search',
+      status: 'in_progress',
+    });
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'diff-edit',
+      title: 'Edited a.ts',
+      kind: 'edit',
+      status: 'completed',
+      content: [{ type: 'diff', path: 'a.ts', oldText: 'old', newText: 'new' }],
+    });
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'diff-patch',
+      name: 'apply_patch',
+      title: 'Patched two files',
+      kind: 'edit',
+      status: 'completed',
+      content: [
+        { type: 'diff', path: 'a.ts', oldText: 'a1', newText: 'a2' },
+        { type: 'diff', path: 'b.ts', oldText: 'b1', newText: 'b2' },
+      ],
+    });
+    expect(toolName(state, record, messageId)).toEqual(['grep', 'edit', 'patch']);
+  });
+
+  it('does not lock a streaming inputless kind:other prose call onto write', () => {
+    const { state, translator, record } = harness();
+    const messageId = translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'widget-1',
+      title: 'Create options widget for news summary',
+      kind: 'other',
+      status: 'in_progress',
+    });
+    translator.apply(record, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'widget-1',
+      title: 'Created options widget for news summary',
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: 'Widget with three options' } }],
+    });
+    expect(toolName(state, record, messageId)).toEqual(['Create options widget for news summary']);
+  });
+
+  it('skips whitespace fallback names and compacts long inputs on demotion', () => {
+    const { state, translator, record } = harness();
+    const messageId = translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'blank-title',
+      name: '',
+      title: '   ',
+      kind: 'search',
+      status: 'completed',
+    });
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'demote-long-input',
+      title: 'Memory search result',
+      kind: 'search',
+      status: 'completed',
+      rawInput: { note: 'X'.repeat(500) },
+    });
+
+    const parts = state.partsOf(record, messageId).filter((p) => p.type === 'tool');
+    expect(parts.map((p) => p.tool)).toEqual(['grep', 'Memory search result']);
+    const demotedInput = parts[1]!.state.input as Record<string, unknown>;
+    expect(typeof demotedInput['note']).toBe('string');
+    expect((demotedInput['note'] as string).length).toBeLessThanOrEqual(120);
+    expect(demotedInput['noteFull']).toEqual({ text: 'X'.repeat(500) });
+  });
 });
 
 /**
@@ -148,6 +255,43 @@ describe('the inference does not read English into a tool name', () => {
   it('keeps a name whose word only LOOKS like a category', () => {
     expect(inferToolName('echo-open', 'other', { n: 3 })).toBe('echo-open');
     expect(inferToolName('echo-ok', 'other', { n: 1 })).toBe('echo-ok');
+  });
+
+  it('keeps multi-word prose titles on the generic card when kind is other and input gives no clue', () => {
+    expect(inferToolName('Create options widget for news summary', 'other', {})).toBe(
+      'Create options widget for news summary',
+    );
+    expect(inferToolName('Search memory for favorite songs', 'other', {})).toBe(
+      'Search memory for favorite songs',
+    );
+    expect(inferToolName('Read the release notes', 'other', {})).toBe('Read the release notes');
+    expect(inferToolName('Run shell script', 'other', {})).toBe('Run shell script');
+    expect(inferToolName('Write summary note', 'other', {})).toBe('Write summary note');
+    expect(inferToolName('Cannot find files in cache', 'other', {})).toBe(
+      'Cannot find files in cache',
+    );
+    expect(inferToolName('Explain how glob patterns work', 'other', {})).toBe(
+      'Explain how glob patterns work',
+    );
+    expect(inferToolName('List files', 'other', {})).toBe('glob');
+    expect(inferToolName('find  files', 'other', {})).toBe('glob');
+    expect(inferToolName('find\tfiles', 'other', {})).toBe('glob');
+  });
+
+  it('requires a directional kind before inferring write from create or save', () => {
+    expect(inferToolName('create_widget', 'other', {})).toBe('create_widget');
+    expect(inferToolName('save_note', 'other', {})).toBe('save_note');
+    expect(inferToolName('create_file', 'edit', {})).toBe('write');
+    expect(inferToolName('save_file', 'edit', {})).toBe('write');
+    expect(inferToolName('create_reader', 'edit', {})).toBe('write');
+  });
+
+  it('still infers explicit single-token tool identifiers under kind other', () => {
+    expect(inferToolName('write_file', 'other', {})).toBe('write');
+    expect(inferToolName('WriteFile', 'other', {})).toBe('write');
+    expect(inferToolName('overwrite_file', 'other', {})).toBe('write');
+    expect(inferToolName('exec_command', 'other', {})).toBe('shell');
+    expect(inferToolName('read_file', 'other', {})).toBe('read');
   });
 
   it('leaves a tool that MANAGES other agents named as it is', () => {
